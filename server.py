@@ -80,8 +80,22 @@ def classify_prompt(prompt: str) -> str:
     return "general"
 
 
+def clean_glimmer_output(text: str, keep_thinking: bool = False) -> tuple[str, str]:
+    """Split optional <think>...</think> reasoning from final answer and strip role tag artifacts."""
+    import re
+    reasoning = ""
+    m = re.search(r"<think>(.*?)</think>", text, flags=re.S)
+    if m:
+        reasoning = m.group(1).strip()
+    ans = strip_thinking(text)
+    # Strip any stray Glimmer chat-template channel prefix
+    ans = re.sub(r"^(?:to=\w+\s*|<\|[^|]+\|>\s*)+", "", ans).strip()
+    return ans, reasoning if keep_thinking else ""
+
+
 def make_handler(state: ForkMindState):
     MODELS = [
+        {"id": "muse-glimmer-1.5-30b", "object": "model", "owned_by": "forkmind"},
         {"id": "forkmind", "object": "model", "owned_by": "forkmind"},
         {"id": "forkmind-fast", "object": "model", "owned_by": "forkmind"},
         {"id": "forkmind-udr", "object": "model", "owned_by": "forkmind"},
@@ -141,39 +155,40 @@ def make_handler(state: ForkMindState):
 
             t0 = time.perf_counter()
             meta = {"mode": model_id}
+            reasoning_text = ""
+            enable_think = effort not in ("none", "off", "false", "")
             with state.lock:
                 if model_id == "forkmind-udr":
                     res = state.udr.answer_udr(user_prompt, max_tokens=min(max_tokens, 256))
-                    text = res.answer
+                    text, reasoning_text = clean_glimmer_output(res.answer, keep_thinking=False)
                     meta.update({"triggered_retrieval": res.triggered_retrieval, "early_max_H": res.early_max_entropy, "top_score": res.top_retrieval_score, "notes": res.notes})
-                elif model_id == "forkmind-fast" or (len(messages) > 2):
-                    enable_think = effort not in ("none", "off", "false")
+                elif model_id == "forkmind-fast" or (len(messages) > 2) or (sys_prompt and len(sys_prompt) > 400):
+                    # Multi-turn or long agent system prompt (e.g. pi): direct Forkable-KV decode with clean effort handling
                     try:
                         full = state.engine.tok.apply_chat_template(messages, tokenize=False, add_generation_prompt=True, enable_thinking=enable_think)
                     except TypeError:
                         full = state.engine.tok.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
                     snap, _ = state.engine.mount_and_prefill(None, full)
                     r = state.engine.decode_from_snapshot(snap, max_tokens=max_tokens, temperature=temperature)
-                    text = strip_thinking(r.text) if not enable_think else r.text
+                    text, reasoning_text = clean_glimmer_output(r.text, keep_thinking=enable_think)
                     meta.update({"mean_H": r.mean_entropy, "max_H": r.max_entropy, "tok_per_sec": r.tok_per_sec})
                 elif model_id == "forkmind-deep":
                     cat = classify_prompt(user_prompt)
                     tr = state.harness.solve(user_prompt, cat)
-                    text = strip_thinking(tr.answer)
+                    text, reasoning_text = clean_glimmer_output(tr.answer, keep_thinking=enable_think)
                     meta.update({"category": cat, "gear_shifted": tr.gear_shifted, "branches": tr.branches_run, "rollbacks": tr.rollbacks, "notes": tr.notes})
                 else:
-                    # Default `forkmind` auto mode
+                    # Default `muse-glimmer-1.5-30b` / `forkmind` auto mode
                     cat = classify_prompt(user_prompt)
-                    if cat in ("coding", "math", "ja_schema") and not sys_prompt:
+                    if cat in ("coding", "math", "ja_schema") and not sys_prompt and not enable_think:
                         tr = state.harness.solve(user_prompt, cat)
-                        text = strip_thinking(tr.answer)
+                        text, reasoning_text = clean_glimmer_output(tr.answer, keep_thinking=False)
                         meta.update({"category": cat, "gear_shifted": tr.gear_shifted, "branches": tr.branches_run, "rollbacks": tr.rollbacks, "notes": tr.notes})
                     else:
-                        enable_think = effort not in ("none", "off", "false")
                         prefix, suffix = state.engine.build_chat_parts(sys_prompt, user_prompt, enable_thinking=enable_think)
                         snap, _ = state.engine.mount_and_prefill(None, prefix + suffix)
                         r = state.engine.decode_from_snapshot(snap, max_tokens=max_tokens, temperature=temperature)
-                        text = strip_thinking(r.text) if not enable_think else r.text
+                        text, reasoning_text = clean_glimmer_output(r.text, keep_thinking=enable_think)
                         meta.update({"mean_H": r.mean_entropy, "max_H": r.max_entropy, "tok_per_sec": r.tok_per_sec})
 
             cid = f"chatcmpl-{uuid.uuid4().hex[:12]}"
@@ -185,6 +200,12 @@ def make_handler(state: ForkMindState):
                 self.send_header("Content-Type", "text/event-stream; charset=utf-8")
                 self.send_header("Cache-Control", "no-cache")
                 self.end_headers()
+                if reasoning_text:
+                    r_chunk = {
+                        "id": cid, "object": "chat.completion.chunk", "created": created, "model": model_id,
+                        "choices": [{"index": 0, "delta": {"role": "assistant", "reasoning_content": reasoning_text}, "finish_reason": None}],
+                    }
+                    self.wfile.write(f"data: {json.dumps(r_chunk, ensure_ascii=False)}\n\n".encode("utf-8"))
                 chunk = {
                     "id": cid, "object": "chat.completion.chunk", "created": created, "model": model_id,
                     "choices": [{"index": 0, "delta": {"role": "assistant", "content": text}, "finish_reason": "stop"}],
@@ -192,12 +213,15 @@ def make_handler(state: ForkMindState):
                 self.wfile.write(f"data: {json.dumps(chunk, ensure_ascii=False)}\n\ndata: [DONE]\n\n".encode("utf-8"))
                 return
 
+            msg_obj = {"role": "assistant", "content": text}
+            if reasoning_text:
+                msg_obj["reasoning_content"] = reasoning_text
             resp = {
                 "id": cid,
                 "object": "chat.completion",
                 "created": created,
                 "model": model_id,
-                "choices": [{"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": "stop"}],
+                "choices": [{"index": 0, "message": msg_obj, "finish_reason": "stop"}],
                 "usage": {"prompt_tokens": 0, "completion_tokens": len(text.split()), "total_tokens": len(text.split())},
                 "forkmind_meta": meta,
             }

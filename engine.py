@@ -10,8 +10,9 @@ from __future__ import annotations
 import copy
 import math
 import time
+from collections import OrderedDict
 from dataclasses import dataclass, field
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 
 import mlx.core as mx
 import mlx_lm
@@ -86,13 +87,150 @@ class ForkMindEngine:
         if hasattr(self.tok, "eos_token_ids"):
             self.eos_ids |= set(self.tok.eos_token_ids)
         self.cartridges: dict[str, KVSnapshot] = {}
+        # Cross-request LRU Prefix KV Cache: maps tuple(token_ids) -> KVSnapshot
+        self.prefix_cache: OrderedDict[tuple[int, ...], KVSnapshot] = OrderedDict()
+        self.max_prefix_entries = 12
         self.stats = {
             "total_prefill_tokens": 0,
             "total_saved_prefill_tokens": 0,
             "total_forks": 0,
             "total_rollbacks": 0,
+            "prefix_cache_hits": 0,
+            "prefix_cache_misses": 0,
         }
         self.load_sec = time.perf_counter() - t0
+
+    def _put_prefix(self, token_ids: list[int], snap: KVSnapshot) -> None:
+        key = tuple(token_ids)
+        if key in self.prefix_cache:
+            self.prefix_cache.move_to_end(key)
+            return
+        self.prefix_cache[key] = snap
+        while len(self.prefix_cache) > self.max_prefix_entries:
+            self.prefix_cache.popitem(last=False)
+
+    def prefill_with_prefix_cache(
+        self,
+        token_ids: list[int],
+        system_boundary: int = 0,
+    ) -> tuple[KVSnapshot, int, int, float]:
+        """Cross-request longest-prefix KV cache lookup + incremental prefill of ONLY the uncached tail.
+
+        Also caches the `system_boundary` snapshot so ALL residents/requests sharing the same system
+        prompt reuse it in ~0.14ms!
+        Returns: (snap, cached_tokens, new_prefill_tokens, prefill_sec).
+        """
+        t0 = time.perf_counter()
+        n = len(token_ids)
+        if n == 0:
+            raise ValueError("Empty token_ids")
+
+        # 1. Exact full-prompt hit (0ms prefill!)
+        full_key = tuple(token_ids)
+        if full_key in self.prefix_cache:
+            self.prefix_cache.move_to_end(full_key)
+            snap = self.prefix_cache[full_key]
+            self.stats["prefix_cache_hits"] += 1
+            self.stats["total_saved_prefill_tokens"] += n
+            return snap, n, 0, time.perf_counter() - t0
+
+        # 2. Longest exact prefix match across all cached snapshots (must leave >=1 token or exact)
+        best_key: Optional[tuple[int, ...]] = None
+        best_len = 0
+        for k in self.prefix_cache.keys():
+            lk = len(k)
+            if lk <= n and lk > best_len:
+                if tuple(token_ids[:lk]) == k:
+                    best_len = lk
+                    best_key = k
+
+        if best_key is not None and best_len > 0:
+            self.prefix_cache.move_to_end(best_key)
+            base_snap = self.prefix_cache[best_key]
+            cache, last_logits = base_snap.fork()
+            self.stats["total_forks"] += 1
+            self.stats["prefix_cache_hits"] += 1
+            self.stats["total_saved_prefill_tokens"] += best_len
+            tail = token_ids[best_len:]
+            if tail:
+                # If system_boundary lies inside tail, snapshot at system_boundary too!
+                if best_len < system_boundary < n:
+                    mid = system_boundary - best_len
+                    cache, mid_logits, _ = self.prefill_tokens(tail[:mid], cache=cache)
+                    sys_snap = self.snapshot_kv(cache, mid_logits, system_boundary, label="sys_prefix")
+                    self._put_prefix(token_ids[:system_boundary], sys_snap)
+                    cache, last_logits, _ = self.prefill_tokens(tail[mid:], cache=cache)
+                else:
+                    cache, last_logits, _ = self.prefill_tokens(tail, cache=cache)
+            snap = self.snapshot_kv(cache, last_logits, n, label="cached_req")
+            self._put_prefix(token_ids, snap)
+            return snap, best_len, len(tail), time.perf_counter() - t0
+
+        # 3. Cold miss: prefill from scratch, snapshotting `system_boundary` for future cross-request reuse!
+        self.stats["prefix_cache_misses"] += 1
+        if 16 <= system_boundary < n:
+            cache, mid_logits, _ = self.prefill_tokens(token_ids[:system_boundary], cache=None)
+            sys_snap = self.snapshot_kv(cache, mid_logits, system_boundary, label="sys_prefix")
+            self._put_prefix(token_ids[:system_boundary], sys_snap)
+            cache, last_logits, _ = self.prefill_tokens(token_ids[system_boundary:], cache=cache)
+        else:
+            cache, last_logits, _ = self.prefill_tokens(token_ids, cache=None)
+        snap = self.snapshot_kv(cache, last_logits, n, label="cached_req")
+        self._put_prefix(token_ids, snap)
+        return snap, 0, n, time.perf_counter() - t0
+
+    def decode_stream_from_snapshot(
+        self,
+        snap: KVSnapshot,
+        max_tokens: int = 512,
+        temperature: float = 0.0,
+        top_p: float = 0.95,
+    ) -> Iterator[tuple[int, str, float]]:
+        """True token-by-token streaming generator yielding (token_id, delta_text, entropy_H) live."""
+        cache, logits = snap.fork()
+        self.stats["total_forks"] += 1
+        gen_ids: list[int] = []
+        prev_text = ""
+
+        for _ in range(max_tokens):
+            lg_f32 = logits.astype(mx.float32)
+            lse = mx.logsumexp(lg_f32)
+            probs = mx.exp(lg_f32 - lse)
+            H_val = lse - mx.sum(probs * lg_f32)
+
+            if temperature <= 1e-5:
+                nxt_mx = mx.argmax(lg_f32)
+                mx.eval(nxt_mx, H_val)
+                nxt = int(nxt_mx.item())
+            else:
+                p_samp = mx.softmax(lg_f32 / temperature)
+                mx.eval(p_samp, H_val)
+                p_np = np.maximum(np.array(p_samp, dtype=np.float64), 0.0)
+                if top_p < 1.0:
+                    order = np.argsort(-p_np)
+                    cut = int(np.searchsorted(np.cumsum(p_np[order]), top_p)) + 1
+                    keep = order[: max(1, cut)]
+                    p_sub = p_np[keep] / p_np[keep].sum()
+                    nxt = int(np.random.choice(keep, p=p_sub))
+                else:
+                    nxt = int(np.random.choice(len(p_np), p=p_np / p_np.sum()))
+
+            if nxt in self.eos_ids:
+                break
+            gen_ids.append(nxt)
+            h_f = max(0.0, float(H_val.item()))
+
+            # Incremental UTF-8-safe delta decode (waits if trailing char is replacement U+FFFD)
+            cur_text = self.tok.decode(gen_ids, skip_special_tokens=True)
+            if cur_text.endswith("\ufffd"):
+                delta = ""
+            else:
+                delta = cur_text[len(prev_text) :]
+                prev_text = cur_text
+            yield nxt, delta, h_f
+
+            out = self.model(mx.array([[nxt]], dtype=mx.int32), cache=cache)
+            logits = out[0, -1, :]
 
     def snapshot_kv(self, cache: list[Any], last_logits: mx.array, token_count: int, label: str = "") -> KVSnapshot:
         """Capture an exact, isolated GPU snapshot of `cache` and `last_logits`."""

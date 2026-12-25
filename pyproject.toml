@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "forkmind"
+version = "0.4.0"
+description = "Monolithic Apple Silicon MLX inference engine + agent harness with Forkable KV Cache, GPU Token-Entropy Auto Gear-Shift, KV-Rollback Self-Healing, and Uncertainty-Driven Retrieval (UDR)."
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "MIT"}
+dependencies = [
+    "mlx>=0.22.0",
+    "mlx-lm>=0.22.0",
+    "numpy>=1.26.0",
+]
+
+[project.scripts]
+forkmind = "cli:main"

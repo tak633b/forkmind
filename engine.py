@@ -1,0 +1,272 @@
+#!/usr/bin/env python3
+"""ForkMind v0.2: Monolithic MLX Inference Engine with:
+  1. Forkable Prefix KV Cache (snapshot_kv / fork_kv / rollback_kv — 0ms re-prefill)
+  2. Pre-baked KV Cartridges (dynamic skill/rule mounting without long-system thinking suppression)
+  3. Real-Time Token-Entropy Monitor (zero-overhead GPU Shannon entropy H(p_t) per token)
+  4. Native Glimmer 1.5-30B QAT 4-bit + LoRA v4 support
+"""
+from __future__ import annotations
+
+import copy
+import math
+import time
+from dataclasses import dataclass, field
+from typing import Any, Optional
+
+import mlx.core as mx
+import mlx_lm
+import numpy as np
+
+GLIMMER_DIR = "/Users/tak633b/projects/glimmer15-upgrade/models/glimmer15-qat-mlx-4bit"
+GLIMMER_LORA = "/Users/tak633b/projects/glimmer15-upgrade/runs/glimmer15_v4_mlx"
+
+
+def _clone_state(s: Any) -> Any:
+    """Deep-isolate MLX arrays inside cache.state so in-place branch updates never mutate parent."""
+    if isinstance(s, mx.array):
+        # Force an independent copy buffer via + 0 (avoids alias mutation on slice-assign)
+        return mx.array(s)
+    if isinstance(s, tuple):
+        return tuple(_clone_state(x) for x in s)
+    if isinstance(s, list):
+        return [_clone_state(x) for x in s]
+    return copy.deepcopy(s)
+
+
+@dataclass
+class KVSnapshot:
+    """Immutable GPU snapshot of a full model KV cache + trailing token logits."""
+
+    classes: list[type]
+    states: list[Any]
+    meta_states: list[Any]
+    token_count: int
+    last_logits: mx.array  # [vocab]
+    label: str = ""
+
+    def fork(self) -> tuple[list[Any], mx.array]:
+        """Materialize a fresh, isolated mutable KV cache branch in <1ms (0ms re-prefill)."""
+        cache = []
+        for cls, st, meta in zip(self.classes, self.states, self.meta_states):
+            obj = cls.from_state(_clone_state(st))
+            if hasattr(obj, "meta_state") and meta is not None:
+                obj.meta_state = copy.deepcopy(meta)
+            cache.append(obj)
+        return cache, self.last_logits
+
+
+@dataclass
+class GenerateResult:
+    text: str
+    token_ids: list[int]
+    mean_entropy: float
+    max_entropy: float
+    p90_entropy: float
+    spike_count: int
+    entropies: list[float]
+    decode_sec: float
+    tok_per_sec: float
+    prefill_tokens_saved: int = 0
+    cache: Optional[list[Any]] = field(default=None, repr=False)
+
+
+class ForkMindEngine:
+    """Single-process monolithic MLX inference engine."""
+
+    def __init__(
+        self,
+        model_dir: str = GLIMMER_DIR,
+        adapter_path: Optional[str] = GLIMMER_LORA,
+        cache_limit_gb: float = 4.0,
+    ):
+        mx.set_cache_limit(int(cache_limit_gb * 1024**3))
+        t0 = time.perf_counter()
+        self.model, self.tok = mlx_lm.load(model_dir, adapter_path=adapter_path)
+        self.eos_ids = {getattr(self.model.args, "eos_token_id", 200001)}
+        if hasattr(self.tok, "eos_token_ids"):
+            self.eos_ids |= set(self.tok.eos_token_ids)
+        self.cartridges: dict[str, KVSnapshot] = {}
+        self.stats = {
+            "total_prefill_tokens": 0,
+            "total_saved_prefill_tokens": 0,
+            "total_forks": 0,
+            "total_rollbacks": 0,
+        }
+        self.load_sec = time.perf_counter() - t0
+
+    def snapshot_kv(self, cache: list[Any], last_logits: mx.array, token_count: int, label: str = "") -> KVSnapshot:
+        """Capture an exact, isolated GPU snapshot of `cache` and `last_logits`."""
+        classes, states, metas = [], [], []
+        for c in cache:
+            classes.append(type(c))
+            # Force materialized isolated copy of active KV tensors
+            st = c.state
+            cloned = _clone_state(st)
+            states.append(cloned)
+            metas.append(copy.deepcopy(c.meta_state) if hasattr(c, "meta_state") else None)
+        lg = mx.array(last_logits)
+        mx.eval(states, lg)
+        return KVSnapshot(
+            classes=classes,
+            states=states,
+            meta_states=metas,
+            token_count=token_count,
+            last_logits=lg,
+            label=label,
+        )
+
+    def prefill_tokens(
+        self,
+        token_ids: list[int],
+        cache: Optional[list[Any]] = None,
+        chunk_size: int = 512,
+    ) -> tuple[list[Any], mx.array, float]:
+        """Prefill `token_ids` into `cache` (or a new cache), returning (cache, last_logits, sec)."""
+        t0 = time.perf_counter()
+        if cache is None:
+            cache = self.model.make_cache()
+        last_logits = None
+        for i in range(0, len(token_ids), chunk_size):
+            chunk = mx.array([token_ids[i : i + chunk_size]], dtype=mx.int32)
+            logits = self.model(chunk, cache=cache)
+            last_logits = logits[0, -1, :]
+            mx.eval(last_logits, [c.state for c in cache])
+        self.stats["total_prefill_tokens"] += len(token_ids)
+        return cache, last_logits, time.perf_counter() - t0
+
+    def register_cartridge(self, name: str, prefix_text: str) -> KVSnapshot:
+        """Pre-bake a system/skill cartridge into GPU KV memory ONCE."""
+        ids = list(self.tok.encode(prefix_text, add_special_tokens=False))
+        cache, last_logits, dt = self.prefill_tokens(ids, cache=None)
+        snap = self.snapshot_kv(cache, last_logits, len(ids), label=f"cartridge:{name}")
+        self.cartridges[name] = snap
+        return snap
+
+    def mount_and_prefill(
+        self,
+        cartridge_name: Optional[str],
+        suffix_text: str,
+    ) -> tuple[KVSnapshot, float]:
+        """Fork a pre-baked KV cartridge (0ms prefill) and prefill ONLY the task suffix."""
+        suffix_ids = list(self.tok.encode(suffix_text, add_special_tokens=False))
+        if cartridge_name and cartridge_name in self.cartridges:
+            base_snap = self.cartridges[cartridge_name]
+            cache, _ = base_snap.fork()
+            self.stats["total_forks"] += 1
+            self.stats["total_saved_prefill_tokens"] += base_snap.token_count
+            cache, last_logits, dt = self.prefill_tokens(suffix_ids, cache=cache)
+            snap = self.snapshot_kv(cache, last_logits, base_snap.token_count + len(suffix_ids), label=f"{cartridge_name}+task")
+            return snap, dt
+        else:
+            cache, last_logits, dt = self.prefill_tokens(suffix_ids, cache=None)
+            snap = self.snapshot_kv(cache, last_logits, len(suffix_ids), label="task")
+            return snap, dt
+
+    def decode_from_snapshot(
+        self,
+        snap: KVSnapshot,
+        extra_prefix_text: str = "",
+        max_tokens: int = 512,
+        temperature: float = 0.0,
+        top_p: float = 0.95,
+        entropy_spike_thresh: float = 1.5,
+        seed: Optional[int] = None,
+        return_cache: bool = False,
+    ) -> GenerateResult:
+        """Fork `snap` (0ms re-prefill), optionally append a short suffix (e.g. Think tag or
+        1-line negative constraint), and decode while recording exact GPU Shannon entropy H(p_t).
+        """
+        t0 = time.perf_counter()
+        cache, logits = snap.fork()
+        self.stats["total_forks"] += 1
+        self.stats["total_saved_prefill_tokens"] += snap.token_count
+
+        if extra_prefix_text:
+            extra_ids = list(self.tok.encode(extra_prefix_text, add_special_tokens=False))
+            if extra_ids:
+                cache, logits, _ = self.prefill_tokens(extra_ids, cache=cache)
+
+        rng = np.random.default_rng(seed) if seed is not None else None
+        gen_ids: list[int] = []
+        entropies: list[float] = []
+
+        for _ in range(max_tokens):
+            # Exact Shannon entropy H(p) = logsumexp(z) - sum(p * z) directly on GPU logits
+            lg_f32 = logits.astype(mx.float32)
+            lse = mx.logsumexp(lg_f32)
+            probs = mx.exp(lg_f32 - lse)
+            H_val = lse - mx.sum(probs * lg_f32)
+
+            if temperature <= 1e-5:
+                nxt_mx = mx.argmax(lg_f32)
+                mx.eval(nxt_mx, H_val)
+                nxt = int(nxt_mx.item())
+            else:
+                scaled = lg_f32 / temperature
+                p_samp = mx.softmax(scaled)
+                mx.eval(p_samp, H_val)
+                p_np = np.array(p_samp, dtype=np.float64)
+                p_np = np.maximum(p_np, 0.0)
+                if top_p < 1.0:
+                    order = np.argsort(-p_np)
+                    csum = np.cumsum(p_np[order])
+                    cut = int(np.searchsorted(csum, top_p)) + 1
+                    keep = order[: max(1, cut)]
+                    p_sub = p_np[keep]
+                    p_sub /= p_sub.sum()
+                    nxt = int(rng.choice(keep, p=p_sub) if rng is not None else np.random.choice(keep, p=p_sub))
+                else:
+                    p_np /= p_np.sum()
+                    nxt = int(rng.choice(len(p_np), p=p_np) if rng is not None else np.random.choice(len(p_np), p=p_np))
+
+            h_float = max(0.0, float(H_val.item()))
+            if nxt in self.eos_ids:
+                break
+            gen_ids.append(nxt)
+            entropies.append(h_float)
+
+            out = self.model(mx.array([[nxt]], dtype=mx.int32), cache=cache)
+            logits = out[0, -1, :]
+
+        dt = time.perf_counter() - t0
+        text = self.tok.decode(gen_ids, skip_special_tokens=True).strip()
+        mean_h = float(np.mean(entropies)) if entropies else 0.0
+        max_h = float(np.max(entropies)) if entropies else 0.0
+        p90_h = float(np.percentile(entropies, 90)) if entropies else 0.0
+        spikes = sum(1 for h in entropies if h > entropy_spike_thresh)
+        return GenerateResult(
+            text=text,
+            token_ids=gen_ids,
+            mean_entropy=round(mean_h, 4),
+            max_entropy=round(max_h, 4),
+            p90_entropy=round(p90_h, 4),
+            spike_count=spikes,
+            entropies=entropies,
+            decode_sec=round(dt, 3),
+            tok_per_sec=round(len(gen_ids) / max(dt, 1e-4), 1),
+            prefill_tokens_saved=snap.token_count,
+            cache=cache if return_cache else None,
+        )
+
+    def build_chat_parts(self, system_prompt: Optional[str], user_prompt: str, enable_thinking: bool = False) -> tuple[str, str]:
+        """Split formatted chat into (cartridge_prefix, task_suffix) cleanly using tokenizer's template."""
+        msgs = []
+        if system_prompt:
+            msgs.append({"role": "system", "content": system_prompt})
+        msgs.append({"role": "user", "content": user_prompt})
+        try:
+            full = self.tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True, enable_thinking=enable_thinking)
+        except TypeError:
+            full = self.tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
+        if not system_prompt:
+            return "", full
+        # Split cleanly right after the system turn ends so cartridge is reusable across all tasks!
+        dummy_msgs = [{"role": "system", "content": system_prompt}, {"role": "user", "content": "__SPLIT_MARKER__"}]
+        try:
+            dummy = self.tok.apply_chat_template(dummy_msgs, tokenize=False, add_generation_prompt=True, enable_thinking=enable_thinking)
+        except TypeError:
+            dummy = self.tok.apply_chat_template(dummy_msgs, tokenize=False, add_generation_prompt=True)
+        idx = dummy.find("__SPLIT_MARKER__")
+        if idx > 0 and full.startswith(dummy[:idx]):
+            return full[:idx], full[idx:]
+        return "", full

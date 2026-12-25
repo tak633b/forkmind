@@ -81,15 +81,20 @@ def classify_prompt(prompt: str) -> str:
 
 
 def clean_glimmer_output(text: str, keep_thinking: bool = False) -> tuple[str, str]:
-    """Split optional <think>...</think> reasoning from final answer and strip role tag artifacts."""
+    """Split Glimmer 1.5 self/user channels or <think>...</think> reasoning cleanly."""
     import re
     reasoning = ""
-    m = re.search(r"<think>(.*?)</think>", text, flags=re.S)
-    if m:
-        reasoning = m.group(1).strip()
-    ans = strip_thinking(text)
-    # Strip any stray Glimmer chat-template channel prefix
-    ans = re.sub(r"^(?:to=\w+\s*|<\|[^|]+\|>\s*)+", "", ans).strip()
+    # Handle Glimmer 1.5 decoded channel format: "...to=user..." when started in self channel
+    if keep_thinking and "to=user" in text:
+        parts = text.split("to=user", 1)
+        reasoning = re.sub(r"^(?:to=self\s*)", "", parts[0]).strip()
+        ans = parts[1].strip()
+    else:
+        m = re.search(r"<think>(.*?)</think>", text, flags=re.S)
+        if m:
+            reasoning = m.group(1).strip()
+        ans = strip_thinking(text)
+        ans = re.sub(r"^(?:to=\w+\s*|<\|[^|]+\|>\s*)+", "", ans).strip()
     return ans, reasoning if keep_thinking else ""
 
 
@@ -168,6 +173,8 @@ def make_handler(state: ForkMindState):
                         full = state.engine.tok.apply_chat_template(messages, tokenize=False, add_generation_prompt=True, enable_thinking=enable_think)
                     except TypeError:
                         full = state.engine.tok.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+                    if full.endswith("<|start|>assistant"):
+                        full += "<|recipient|>self<|message|>" if enable_think else "<|recipient|>user<|message|>"
                     snap, _ = state.engine.mount_and_prefill(None, full)
                     r = state.engine.decode_from_snapshot(snap, max_tokens=max_tokens, temperature=temperature)
                     text, reasoning_text = clean_glimmer_output(r.text, keep_thinking=enable_think)

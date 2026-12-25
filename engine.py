@@ -254,18 +254,25 @@ class ForkMindEngine:
         if system_prompt:
             msgs.append({"role": "system", "content": system_prompt})
         msgs.append({"role": "user", "content": user_prompt})
+        kwargs = {"tokenize": False, "add_generation_prompt": True}
         try:
-            full = self.tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True, enable_thinking=enable_thinking)
+            full = self.tok.apply_chat_template(msgs, enable_thinking=enable_thinking, **kwargs)
         except TypeError:
-            full = self.tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
+            full = self.tok.apply_chat_template(msgs, **kwargs)
+        # Glimmer 1.5 channel forcing: when thinking is OFF, jump directly to `<|recipient|>user<|message|>`
+        if full.endswith("<|start|>assistant"):
+            if not enable_thinking:
+                full += "<|recipient|>user<|message|>"
+            else:
+                full += "<|recipient|>self<|message|>"
         if not system_prompt:
             return "", full
         # Split cleanly right after the system turn ends so cartridge is reusable across all tasks!
         dummy_msgs = [{"role": "system", "content": system_prompt}, {"role": "user", "content": "__SPLIT_MARKER__"}]
         try:
-            dummy = self.tok.apply_chat_template(dummy_msgs, tokenize=False, add_generation_prompt=True, enable_thinking=enable_thinking)
+            dummy = self.tok.apply_chat_template(dummy_msgs, enable_thinking=enable_thinking, **kwargs)
         except TypeError:
-            dummy = self.tok.apply_chat_template(dummy_msgs, tokenize=False, add_generation_prompt=True)
+            dummy = self.tok.apply_chat_template(dummy_msgs, **kwargs)
         idx = dummy.find("__SPLIT_MARKER__")
         if idx > 0 and full.startswith(dummy[:idx]):
             return full[:idx], full[idx:]

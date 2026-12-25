@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""ForkMind v0.5 OpenAI-Compatible Monolithic Inference Server (Zero-Dependency HTTP + True SSE).
+"""ForkMind v0.6 OpenAI-Compatible Monolithic Inference Server (Zero-Dependency HTTP + True SSE).
 
 Features:
+  - DFlash-2 Block-Parallel Speculative Decoding (100% lossless 2-3x decode speedup!)
   - Cross-Request LRU Prefix KV Cache (automatically caches shared system prompts & multi-turn prefixes)
+  - Priority Request Queue (`priority` JSON field or `X-ForkMind-Priority: high|normal|low` header)
   - True Token-by-Token SSE Streaming (`stream: true` flushes every token live -> ultra-low TTFT!)
   - Exact OpenAI `usage` + `prompt_tokens_details.cached_tokens` telemetry
   - 5 modes backed by ONE loaded model:
@@ -14,7 +16,9 @@ Features:
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import glob
+import heapq
 import json
 import os
 import re
@@ -25,9 +29,85 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Optional
 
-from engine import ForkMindEngine, GLIMMER_DIR, GLIMMER_LORA
+from engine import DEFAULT_DRAFT_DIR, ForkMindEngine, GLIMMER_DIR, GLIMMER_LORA
 from harness import ForkMindHarness, strip_thinking
 from udr import ForkMindUDR, HybridKnowledgeIndex
+
+
+class PriorityLock:
+    """Thread-safe priority mutex: lower priority number jumps ahead of queued higher numbers (FIFO on ties)."""
+
+    def __init__(self):
+        self._cond = threading.Condition()
+        self._held = False
+        self._seq = 0
+        self._waiters: list[tuple[int, int, threading.Event]] = []
+        self.priority_jumps = 0
+
+    @property
+    def queue_depth(self) -> int:
+        with self._cond:
+            return len(self._waiters)
+
+    @contextmanager
+    def hold(self, priority: int = 5):
+        ev = threading.Event()
+        with self._cond:
+            if not self._held and not self._waiters:
+                self._held = True
+                wait_ms = 0.0
+            else:
+                t_q = time.perf_counter()
+                self._seq += 1
+                item = (int(priority), self._seq, ev)
+                if self._waiters and int(priority) < self._waiters[-1][0]:
+                    self.priority_jumps += 1
+                heapq.heappush(self._waiters, item)
+                while True:
+                    if not self._held and self._waiters[0] is item:
+                        heapq.heappop(self._waiters)
+                        self._held = True
+                        wait_ms = (time.perf_counter() - t_q) * 1000.0
+                        break
+                    self._cond.wait()
+        try:
+            yield wait_ms
+        finally:
+            with self._cond:
+                self._held = False
+                self._cond.notify_all()
+
+
+_PRIORITY_MAP = {
+    "urgent": 0,
+    "critical": 0,
+    "realtime": 0,
+    "high": 1,
+    "normal": 5,
+    "default": 5,
+    "low": 10,
+    "background": 10,
+    "idle": 15,
+}
+
+
+def parse_priority(body: dict, headers) -> int:
+    raw = body.get("priority")
+    if raw is None and isinstance(body.get("metadata"), dict):
+        raw = body["metadata"].get("priority")
+    if raw is None:
+        raw = headers.get("X-ForkMind-Priority") or headers.get("X-Priority")
+    if raw is None:
+        return 5
+    if isinstance(raw, (int, float)):
+        return int(raw)
+    s = str(raw).strip().lower()
+    if s in _PRIORITY_MAP:
+        return _PRIORITY_MAP[s]
+    try:
+        return int(s)
+    except ValueError:
+        return 5
 
 
 def load_knowledge_dir(folder: Optional[str]) -> list[dict[str, str]]:
@@ -51,9 +131,19 @@ def load_knowledge_dir(folder: Optional[str]) -> list[dict[str, str]]:
 
 
 class ForkMindState:
-    def __init__(self, model_dir: str, adapter_path: Optional[str], knowledge_dir: Optional[str]):
-        self.lock = threading.Lock()
-        self.engine = ForkMindEngine(model_dir=model_dir, adapter_path=adapter_path)
+    def __init__(
+        self,
+        model_dir: str,
+        adapter_path: Optional[str],
+        knowledge_dir: Optional[str],
+        draft_model_dir: Optional[str] = None,
+    ):
+        self.lock = PriorityLock()
+        self.engine = ForkMindEngine(
+            model_dir=model_dir,
+            adapter_path=adapter_path,
+            draft_model_dir=draft_model_dir,
+        )
         self.harness = ForkMindHarness(self.engine)
         self.docs = load_knowledge_dir(knowledge_dir)
         self.index = HybridKnowledgeIndex(self.docs)
@@ -61,7 +151,7 @@ class ForkMindState:
 
     def add_knowledge_dir(self, folder: str) -> int:
         new_docs = load_knowledge_dir(folder)
-        with self.lock:
+        with self.lock.hold(priority=10):
             self.docs.extend(new_docs)
             self.index = HybridKnowledgeIndex(self.docs)
             self.udr.index = self.index
@@ -146,7 +236,10 @@ def make_handler(state: ForkMindState):
             if self.path == "/health":
                 self._send_json(200, {
                     "status": "ok",
-                    "engine": "ForkMind-v0.5",
+                    "engine": "ForkMind-v0.6",
+                    "dflash_enabled": state.engine.draft is not None,
+                    "queue_depth": state.lock.queue_depth,
+                    "priority_jumps": state.lock.priority_jumps,
                     "prefix_cache_entries": len(state.engine.prefix_cache),
                     "udr_docs": state.index.N,
                     "stats": state.engine.stats,
@@ -155,6 +248,10 @@ def make_handler(state: ForkMindState):
                 self._send_json(200, {"object": "list", "data": MODELS})
             elif self.path == "/v1/stats":
                 self._send_json(200, {
+                    "engine": "ForkMind-v0.6",
+                    "dflash_enabled": state.engine.draft is not None,
+                    "queue_depth": state.lock.queue_depth,
+                    "priority_jumps": state.lock.priority_jumps,
                     "engine_stats": state.engine.stats,
                     "prefix_cache_entries": len(state.engine.prefix_cache),
                     "prefix_cache_lens": [len(k) for k in state.engine.prefix_cache.keys()],
@@ -185,6 +282,7 @@ def make_handler(state: ForkMindState):
             stream = bool(body.get("stream", False))
             effort = str(body.get("reasoning_effort", "none")).lower()
             enable_think = effort not in ("none", "off", "false", "")
+            priority = parse_priority(body, self.headers)
 
             user_prompt = ""
             sys_prompt = None
@@ -221,8 +319,9 @@ def make_handler(state: ForkMindState):
                     in_user_channel = not enable_think
                     buf_for_split = ""
 
-                    with state.lock:
+                    with state.lock.hold(priority=priority) as queue_wait_ms:
                         snap, cached_toks, new_toks, pf_sec = state.engine.prefill_with_prefix_cache(full_ids, system_boundary=sys_boundary)
+                        t_dec0 = time.perf_counter()
                         for tok_id, delta, h_f in state.engine.decode_stream_from_snapshot(snap, max_tokens=max_tokens, temperature=temperature, top_p=top_p):
                             comp_tokens += 1
                             if comp_tokens == 1:
@@ -251,6 +350,7 @@ def make_handler(state: ForkMindState):
 
                         if not in_user_channel and buf_for_split:
                             self._send_sse({"id": cid, "object": "chat.completion.chunk", "created": created, "model": model_id, "choices": [{"index": 0, "delta": {"reasoning_content": buf_for_split}, "finish_reason": None}]})
+                        dec_sec = max(time.perf_counter() - t_dec0, 1e-6)
 
                     # Final stop + exact usage chunk
                     usage_obj = {
@@ -264,8 +364,11 @@ def make_handler(state: ForkMindState):
                         "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
                         "usage": usage_obj,
                         "forkmind_meta": {
-                            "mode": model_id, "cached_tokens": cached_toks, "new_prefill_tokens": new_toks,
+                            "mode": model_id, "priority": priority, "queue_wait_ms": round(queue_wait_ms, 1),
+                            "dflash": state.engine.draft is not None,
+                            "cached_tokens": cached_toks, "new_prefill_tokens": new_toks,
                             "prefill_ms": round(pf_sec * 1000.0, 1), "ttft_ms": ttft_ms,
+                            "tok_per_sec": round(comp_tokens / dec_sec, 1),
                             "elapsed_sec": round(time.perf_counter() - t0, 3),
                         },
                     })
@@ -274,7 +377,7 @@ def make_handler(state: ForkMindState):
                     return
 
                 # Non-streaming direct fast path with Prefix KV Cache
-                with state.lock:
+                with state.lock.hold(priority=priority) as queue_wait_ms:
                     snap, cached_toks, new_toks, pf_sec = state.engine.prefill_with_prefix_cache(full_ids, system_boundary=sys_boundary)
                     r = state.engine.decode_from_snapshot(snap, max_tokens=max_tokens, temperature=temperature, top_p=top_p)
                 text, reasoning_text = clean_glimmer_output(r.text, keep_thinking=enable_think)
@@ -292,7 +395,9 @@ def make_handler(state: ForkMindState):
                         "prompt_tokens_details": {"cached_tokens": cached_toks},
                     },
                     "forkmind_meta": {
-                        "mode": model_id, "cached_tokens": cached_toks, "new_prefill_tokens": new_toks,
+                        "mode": model_id, "priority": priority, "queue_wait_ms": round(queue_wait_ms, 1),
+                        "dflash": state.engine.draft is not None,
+                        "cached_tokens": cached_toks, "new_prefill_tokens": new_toks,
                         "prefill_ms": round(pf_sec * 1000.0, 1), "mean_H": r.mean_entropy, "max_H": r.max_entropy,
                         "tok_per_sec": r.tok_per_sec, "elapsed_sec": round(time.perf_counter() - t0, 3),
                     },
@@ -302,9 +407,10 @@ def make_handler(state: ForkMindState):
             # Specialized Harness paths: `forkmind-udr`, `forkmind-deep`, or short auto coding/math/ja_schema
             full_ids, _ = state.format_messages_with_boundary(messages, enable_think=enable_think)
             prompt_tokens = len(full_ids)
-            meta = {"mode": model_id}
+            meta = {"mode": model_id, "priority": priority}
             reasoning_text = ""
-            with state.lock:
+            with state.lock.hold(priority=priority) as queue_wait_ms:
+                meta["queue_wait_ms"] = round(queue_wait_ms, 1)
                 if model_id == "forkmind-udr":
                     res = state.udr.answer_udr(user_prompt, max_tokens=min(max_tokens, 256))
                     text, reasoning_text = clean_glimmer_output(res.answer, keep_thinking=False)
@@ -350,19 +456,26 @@ def make_handler(state: ForkMindState):
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="ForkMind v0.5 OpenAI-Compatible Inference Server")
+    ap = argparse.ArgumentParser(description="ForkMind v0.6 OpenAI-Compatible Inference Server")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=18945)
     ap.add_argument("--model-dir", default=GLIMMER_DIR)
     ap.add_argument("--adapter-path", default=GLIMMER_LORA)
+    ap.add_argument("--draft-model-dir", default=DEFAULT_DRAFT_DIR)
+    ap.add_argument("--no-draft", action="store_true", help="Disable DFlash-2 speculative decoding")
     ap.add_argument("--knowledge-dir", default=None)
     args = ap.parse_args()
 
     adapter = args.adapter_path if args.adapter_path and os.path.exists(args.adapter_path) else None
-    print(f"[ForkMind v0.5] Loading engine ({args.model_dir})...", flush=True)
-    state = ForkMindState(args.model_dir, adapter, args.knowledge_dir)
-    print(f"[ForkMind v0.5] Ready in {state.engine.load_sec:.2f}s | Cartridges={list(state.engine.cartridges.keys())} | UDR docs={state.index.N}", flush=True)
-    print(f"[ForkMind v0.5] Listening on http://{args.host}:{args.port}/v1", flush=True)
+    draft_dir = None if args.no_draft else (args.draft_model_dir if args.draft_model_dir and os.path.isdir(args.draft_model_dir) else None)
+    print(f"[ForkMind v0.6] Loading engine ({args.model_dir}) | DFlash-2={draft_dir or 'OFF'}...", flush=True)
+    state = ForkMindState(args.model_dir, adapter, args.knowledge_dir, draft_model_dir=draft_dir)
+    print(
+        f"[ForkMind v0.6] Ready in {state.engine.load_sec:.2f}s | DFlash-2={'ON' if state.engine.draft else 'OFF'} "
+        f"| Cartridges={list(state.engine.cartridges.keys())} | UDR docs={state.index.N}",
+        flush=True,
+    )
+    print(f"[ForkMind v0.6] Listening on http://{args.host}:{args.port}/v1", flush=True)
     ThreadingHTTPServer((args.host, args.port), make_handler(state)).serve_forever()
 
 

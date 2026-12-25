@@ -259,12 +259,12 @@ class ForkMindEngine:
             full = self.tok.apply_chat_template(msgs, enable_thinking=enable_thinking, **kwargs)
         except TypeError:
             full = self.tok.apply_chat_template(msgs, **kwargs)
-        # Glimmer 1.5 channel forcing: when thinking is OFF, jump directly to `<|recipient|>user<|message|>`
+        # Glimmer 1.5 channel forcing: when thinking is OFF, jump directly to `to=user<|message|>`
         if full.endswith("<|start|>assistant"):
             if not enable_thinking:
-                full += "<|recipient|>user<|message|>"
+                full += " to=user<|message|>"
             else:
-                full += "<|recipient|>self<|message|>"
+                full += " to=self<|message|>"
         if not system_prompt:
             return "", full
         # Split cleanly right after the system turn ends so cartridge is reusable across all tasks!

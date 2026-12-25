@@ -174,7 +174,7 @@ def make_handler(state: ForkMindState):
                     except TypeError:
                         full = state.engine.tok.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
                     if full.endswith("<|start|>assistant"):
-                        full += "<|recipient|>self<|message|>" if enable_think else "<|recipient|>user<|message|>"
+                        full += " to=self<|message|>" if enable_think else " to=user<|message|>"
                     snap, _ = state.engine.mount_and_prefill(None, full)
                     r = state.engine.decode_from_snapshot(snap, max_tokens=max_tokens, temperature=temperature)
                     text, reasoning_text = clean_glimmer_output(r.text, keep_thinking=enable_think)

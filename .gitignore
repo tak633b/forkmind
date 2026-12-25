@@ -8,3 +8,8 @@ benchmarks/
 *.gguf
 *.npy
 *.bin
+
+adapters/
+*.log
+*_results.json
+*_bench.json

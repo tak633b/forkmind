@@ -36,6 +36,12 @@ try:
 except Exception:
     dflash_mlx = None
 
+try:
+    from engram import DEFAULT_ADAPTER_PATH as DEFAULT_ENGRAM_ADAPTER, ForkMindEngram
+except Exception:
+    DEFAULT_ENGRAM_ADAPTER = Path("/Users/tak633b/projects/forkmind/adapters/qwen4_ple_glimmer15.safetensors")
+    ForkMindEngram = None
+
 
 def _clone_state(s: Any) -> Any:
     """Deep-isolate MLX arrays inside cache.state so in-place branch updates never mutate parent."""
@@ -60,6 +66,7 @@ class KVSnapshot:
     last_logits: mx.array  # [vocab]
     label: str = ""
     tail_hidden: Optional[mx.array] = None  # [1, L_tail, 5*H] for DFlash-2 speculative decoding
+    tail_token_ids: tuple[int, ...] = ()    # trailing 8 token IDs for causal Engram suffix bridge
 
     def fork(self) -> tuple[list[Any], mx.array]:
         """Materialize a fresh, isolated mutable KV cache branch in <1ms (0ms re-prefill)."""
@@ -95,6 +102,7 @@ class ForkMindEngine:
         model_dir: str = GLIMMER_DIR,
         adapter_path: Optional[str] = GLIMMER_LORA,
         draft_model_dir: Optional[str] = None,
+        engram_adapter_path: Optional[str] = None,
         cache_limit_gb: float = 4.0,
     ):
         mx.set_cache_limit(int(cache_limit_gb * 1024**3))
@@ -112,6 +120,13 @@ class ForkMindEngine:
         self.eos_ids = {getattr(self.model.args, "eos_token_id", 200001)}
         if hasattr(self.tok, "eos_token_ids"):
             self.eos_ids |= set(self.tok.eos_token_ids)
+
+        # Optional Zero-Copy Qwen4 PLE Engram Graft (Layer-0 hook, attaches BEFORE DFlash-2 Layer 1..49 hooks!)
+        self.engram = None
+        if engram_adapter_path and os.path.isfile(engram_adapter_path) and ForkMindEngram is not None:
+            tok_json = os.path.join(model_dir, "tokenizer.json")
+            self.engram = ForkMindEngram(adapter_path=engram_adapter_path, recipient_tok_path=tok_json)
+            self.engram.attach(self.model)
 
         # Optional DFlash-2 Speculative Draft Model (100% lossless 2-3x decode speedup!)
         self.draft = None
@@ -245,13 +260,13 @@ class ForkMindEngine:
             if tail:
                 if best_len < system_boundary < n:
                     mid = system_boundary - best_len
-                    cache, mid_logits, _ = self.prefill_tokens(tail[:mid], cache=cache, prev_tail_hidden=prev_th)
-                    sys_snap = self.snapshot_kv(cache, mid_logits, system_boundary, label="sys_prefix", tail_hidden=self._last_tail_hidden)
+                    cache, mid_logits, _ = self.prefill_tokens(tail[:mid], cache=cache, prev_tail_hidden=prev_th, prev_token_ids=token_ids[max(0, best_len - 8):best_len])
+                    sys_snap = self.snapshot_kv(cache, mid_logits, system_boundary, label="sys_prefix", tail_hidden=self._last_tail_hidden, tail_token_ids=tuple(token_ids[max(0, system_boundary - 8):system_boundary]))
                     self._put_prefix(token_ids[:system_boundary], sys_snap)
-                    cache, last_logits, _ = self.prefill_tokens(tail[mid:], cache=cache, prev_tail_hidden=self._last_tail_hidden)
+                    cache, last_logits, _ = self.prefill_tokens(tail[mid:], cache=cache, prev_tail_hidden=self._last_tail_hidden, prev_token_ids=token_ids[max(0, system_boundary - 8):system_boundary])
                 else:
-                    cache, last_logits, _ = self.prefill_tokens(tail, cache=cache, prev_tail_hidden=prev_th)
-            snap = self.snapshot_kv(cache, last_logits, n, label="cached_req", tail_hidden=self._last_tail_hidden)
+                    cache, last_logits, _ = self.prefill_tokens(tail, cache=cache, prev_tail_hidden=prev_th, prev_token_ids=token_ids[max(0, best_len - 8):best_len])
+            snap = self.snapshot_kv(cache, last_logits, n, label="cached_req", tail_hidden=self._last_tail_hidden, tail_token_ids=tuple(token_ids[-8:]))
             self._put_prefix(token_ids, snap)
             return snap, best_len, len(tail), time.perf_counter() - t0
 
@@ -259,12 +274,12 @@ class ForkMindEngine:
         self.stats["prefix_cache_misses"] += 1
         if 16 <= system_boundary < n:
             cache, mid_logits, _ = self.prefill_tokens(token_ids[:system_boundary], cache=None)
-            sys_snap = self.snapshot_kv(cache, mid_logits, system_boundary, label="sys_prefix", tail_hidden=self._last_tail_hidden)
+            sys_snap = self.snapshot_kv(cache, mid_logits, system_boundary, label="sys_prefix", tail_hidden=self._last_tail_hidden, tail_token_ids=tuple(token_ids[max(0, system_boundary - 8):system_boundary]))
             self._put_prefix(token_ids[:system_boundary], sys_snap)
-            cache, last_logits, _ = self.prefill_tokens(token_ids[system_boundary:], cache=cache, prev_tail_hidden=self._last_tail_hidden)
+            cache, last_logits, _ = self.prefill_tokens(token_ids[system_boundary:], cache=cache, prev_tail_hidden=self._last_tail_hidden, prev_token_ids=token_ids[max(0, system_boundary - 8):system_boundary])
         else:
             cache, last_logits, _ = self.prefill_tokens(token_ids, cache=None)
-        snap = self.snapshot_kv(cache, last_logits, n, label="cached_req", tail_hidden=self._last_tail_hidden)
+        snap = self.snapshot_kv(cache, last_logits, n, label="cached_req", tail_hidden=self._last_tail_hidden, tail_token_ids=tuple(token_ids[-8:]))
         self._put_prefix(token_ids, snap)
         return snap, 0, n, time.perf_counter() - t0
 
@@ -324,7 +339,16 @@ class ForkMindEngine:
                 prev_text = cur_text
             yield nxt, delta, h_f
 
-            out = self.model(mx.array([[nxt]], dtype=mx.int32), cache=cache)
+            if self.engram is not None and self.engram.mode != "off":
+                alpha_d = self.engram.alpha_for_entropy(h_f)
+                if alpha_d > 0.0:
+                    ctx = list(snap.tail_token_ids) + gen_ids[-8:]
+                    self.engram.set_context(ctx, alpha=alpha_d, is_decode=True)
+            try:
+                out = self.model(mx.array([[nxt]], dtype=mx.int32), cache=cache)
+            finally:
+                if self.engram is not None:
+                    self.engram.clear_context()
             logits = out[0, -1, :]
 
     def _decode_stream_dflash2(
@@ -368,9 +392,10 @@ class ForkMindEngine:
         draft_cache = draft.make_cache()
         hidden = snap.tail_hidden  # [1, L_tail, 5*H]
 
-        # MoE-aware Adaptive Block Size: start at 6 to minimize MoE expert union on casual prose,
+        # MoE-aware Adaptive Block Size: start at 8 to minimize MoE expert union on casual prose,
         # rapidly scale up to full block_size (16) on structured JSON / code / high-acceptance runs!
         cur_bs = min(8, block_size)
+        last_H = max(0.0, H_first)
         n = 1
         while n < max_tokens:
             bs = min(cur_bs, block_size, max_tokens - n + 1)
@@ -384,7 +409,16 @@ class ForkMindEngine:
             mx.eval(draft_tokens)
 
             verify_input = mx.concatenate([mx.array([[gen_ids[-1]]], dtype=mx.int32), draft_tokens], axis=1)
-            v_logits = self.model(verify_input, cache=cache)
+            if self.engram is not None and self.engram.mode != "off":
+                alpha_d = self.engram.alpha_for_entropy(last_H)
+                if alpha_d > 0.0:
+                    ctx_v = list(snap.tail_token_ids) + gen_ids[-8:] + draft_tokens[0].tolist()
+                    self.engram.set_context(ctx_v, alpha=alpha_d, is_decode=True)
+            try:
+                v_logits = self.model(verify_input, cache=cache)
+            finally:
+                if self.engram is not None:
+                    self.engram.clear_context()
             v_hidden = mx.concatenate(self.model._hidden_states, axis=-1).astype(mx.bfloat16)
 
             if temperature > 1e-5:
@@ -398,6 +432,12 @@ class ForkMindEngine:
                 t_list = target_tokens[0].tolist()
                 accepted = next((i for i in range(len(d_list)) if d_list[i] != t_list[i]), len(d_list))
                 bonus = t_list[accepted]
+
+            # Update GPU Shannon entropy at the bonus position for next-cycle dynamic Engram gating
+            if self.engram is not None and self.engram.mode != "off":
+                blg = v_logits[0, accepted, :].astype(mx.float32)
+                blse = mx.logsumexp(blg)
+                last_H = max(0.0, float((blse - mx.sum(mx.exp(blg - blse) * blg)).item()))
 
             d_list = draft_tokens[0].tolist()
             new_tokens = (d_list[:accepted] + [bonus])[: max_tokens - n]
@@ -444,6 +484,7 @@ class ForkMindEngine:
         token_count: int,
         label: str = "",
         tail_hidden: Optional[mx.array] = None,
+        tail_token_ids: tuple[int, ...] = (),
     ) -> KVSnapshot:
         """Capture an exact, isolated GPU snapshot of `cache`, `last_logits`, and optional DFlash tail hidden."""
         classes, states, metas = [], [], []
@@ -467,6 +508,7 @@ class ForkMindEngine:
             last_logits=lg,
             label=label,
             tail_hidden=th,
+            tail_token_ids=tail_token_ids,
         )
 
     def prefill_tokens(
@@ -475,18 +517,29 @@ class ForkMindEngine:
         cache: Optional[list[Any]] = None,
         chunk_size: int = 512,
         prev_tail_hidden: Optional[mx.array] = None,
+        prev_token_ids: Optional[list[int]] = None,
     ) -> tuple[list[Any], mx.array, float]:
         """Prefill `token_ids` into `cache` (or a new cache), returning (cache, last_logits, sec).
         Updates `self._last_tail_hidden` for DFlash-2 when `self.draft` is attached.
+        Injects Zero-Copy Qwen4 PLE Engram at Layer 0 when `self.engram` is active.
         """
         t0 = time.perf_counter()
         if cache is None:
             cache = self.model.make_cache()
         last_logits = None
         tail_h = prev_tail_hidden
+        prefix_hist = list(prev_token_ids[-8:]) if prev_token_ids else []
         for i in range(0, len(token_ids), chunk_size):
-            chunk = mx.array([token_ids[i : i + chunk_size]], dtype=mx.int32)
-            logits = self.model(chunk, cache=cache)
+            chunk_ids = token_ids[i : i + chunk_size]
+            chunk = mx.array([chunk_ids], dtype=mx.int32)
+            if self.engram is not None and self.engram.mode != "off":
+                ctx_ids = (prefix_hist + chunk_ids) if i == 0 else token_ids[max(0, i - 8) : i + len(chunk_ids)]
+                self.engram.set_context(ctx_ids, alpha=self.engram.alpha_prefill, is_decode=False)
+            try:
+                logits = self.model(chunk, cache=cache)
+            finally:
+                if self.engram is not None:
+                    self.engram.clear_context()
             last_logits = logits[0, -1, :]
             if self.draft is not None and hasattr(self.model, "_hidden_states"):
                 h_cat = mx.concatenate(self.model._hidden_states, axis=-1).astype(mx.bfloat16)

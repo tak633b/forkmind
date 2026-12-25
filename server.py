@@ -29,7 +29,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Optional
 
-from engine import DEFAULT_DRAFT_DIR, ForkMindEngine, GLIMMER_DIR, GLIMMER_LORA
+from engine import DEFAULT_DRAFT_DIR, DEFAULT_ENGRAM_ADAPTER, ForkMindEngine, GLIMMER_DIR, GLIMMER_LORA
 from harness import ForkMindHarness, strip_thinking
 from udr import ForkMindUDR, HybridKnowledgeIndex
 
@@ -137,12 +137,14 @@ class ForkMindState:
         adapter_path: Optional[str],
         knowledge_dir: Optional[str],
         draft_model_dir: Optional[str] = None,
+        engram_adapter_path: Optional[str] = None,
     ):
         self.lock = PriorityLock()
         self.engine = ForkMindEngine(
             model_dir=model_dir,
             adapter_path=adapter_path,
             draft_model_dir=draft_model_dir,
+            engram_adapter_path=engram_adapter_path,
         )
         self.harness = ForkMindHarness(self.engine)
         self.docs = load_knowledge_dir(knowledge_dir)
@@ -212,6 +214,7 @@ def make_handler(state: ForkMindState):
         {"id": "muse-glimmer-1.5-30b", "object": "model", "owned_by": "forkmind"},
         {"id": "forkmind", "object": "model", "owned_by": "forkmind"},
         {"id": "forkmind-fast", "object": "model", "owned_by": "forkmind"},
+        {"id": "forkmind-engram", "object": "model", "owned_by": "forkmind"},
         {"id": "forkmind-udr", "object": "model", "owned_by": "forkmind"},
         {"id": "forkmind-deep", "object": "model", "owned_by": "forkmind"},
     ]
@@ -236,23 +239,29 @@ def make_handler(state: ForkMindState):
             if self.path == "/health":
                 self._send_json(200, {
                     "status": "ok",
-                    "engine": "ForkMind-v0.6",
+                    "engine": "ForkMind-v0.7",
                     "dflash_enabled": state.engine.draft is not None,
+                    "engram_enabled": state.engine.engram is not None,
+                    "engram_mode": state.engine.engram.mode if state.engine.engram else "off",
                     "queue_depth": state.lock.queue_depth,
                     "priority_jumps": state.lock.priority_jumps,
                     "prefix_cache_entries": len(state.engine.prefix_cache),
                     "udr_docs": state.index.N,
                     "stats": state.engine.stats,
+                    "engram_stats": state.engine.engram.stats if state.engine.engram else {},
                 })
             elif self.path == "/v1/models":
                 self._send_json(200, {"object": "list", "data": MODELS})
             elif self.path == "/v1/stats":
                 self._send_json(200, {
-                    "engine": "ForkMind-v0.6",
+                    "engine": "ForkMind-v0.7",
                     "dflash_enabled": state.engine.draft is not None,
+                    "engram_enabled": state.engine.engram is not None,
+                    "engram_mode": state.engine.engram.mode if state.engine.engram else "off",
                     "queue_depth": state.lock.queue_depth,
                     "priority_jumps": state.lock.priority_jumps,
                     "engine_stats": state.engine.stats,
+                    "engram_stats": state.engine.engram.stats if state.engine.engram else {},
                     "prefix_cache_entries": len(state.engine.prefix_cache),
                     "prefix_cache_lens": [len(k) for k in state.engine.prefix_cache.keys()],
                     "cartridges": list(state.engine.cartridges.keys()),
@@ -283,6 +292,13 @@ def make_handler(state: ForkMindState):
             effort = str(body.get("reasoning_effort", "none")).lower()
             enable_think = effort not in ("none", "off", "false", "")
             priority = parse_priority(body, self.headers)
+            engram_req = body.get("engram")
+            if engram_req is None:
+                engram_mode = "always" if model_id == "forkmind-engram" else "entropy"
+            elif isinstance(engram_req, bool):
+                engram_mode = "entropy" if engram_req else "off"
+            else:
+                engram_mode = str(engram_req).lower() if str(engram_req).lower() in ("off", "entropy", "always") else "entropy"
 
             user_prompt = ""
             sys_prompt = None
@@ -298,7 +314,7 @@ def make_handler(state: ForkMindState):
 
             # Fast direct path (Cross-Request Prefix KV Cache + TRUE Token-by-Token SSE Streaming!)
             use_direct_fast = (
-                model_id == "forkmind-fast"
+                model_id in ("forkmind-fast", "forkmind-engram")
                 or len(messages) > 2
                 or (sys_prompt is not None and len(sys_prompt) > 250)
                 or (model_id in ("muse-glimmer-1.5-30b", "forkmind") and (enable_think or classify_prompt(user_prompt) == "general"))
@@ -320,6 +336,8 @@ def make_handler(state: ForkMindState):
                     buf_for_split = ""
 
                     with state.lock.hold(priority=priority) as queue_wait_ms:
+                        if state.engine.engram is not None:
+                            state.engine.engram.mode = engram_mode
                         snap, cached_toks, new_toks, pf_sec = state.engine.prefill_with_prefix_cache(full_ids, system_boundary=sys_boundary)
                         t_dec0 = time.perf_counter()
                         for tok_id, delta, h_f in state.engine.decode_stream_from_snapshot(snap, max_tokens=max_tokens, temperature=temperature, top_p=top_p):
@@ -378,6 +396,8 @@ def make_handler(state: ForkMindState):
 
                 # Non-streaming direct fast path with Prefix KV Cache
                 with state.lock.hold(priority=priority) as queue_wait_ms:
+                    if state.engine.engram is not None:
+                        state.engine.engram.mode = engram_mode
                     snap, cached_toks, new_toks, pf_sec = state.engine.prefill_with_prefix_cache(full_ids, system_boundary=sys_boundary)
                     r = state.engine.decode_from_snapshot(snap, max_tokens=max_tokens, temperature=temperature, top_p=top_p)
                 text, reasoning_text = clean_glimmer_output(r.text, keep_thinking=enable_think)
@@ -456,26 +476,30 @@ def make_handler(state: ForkMindState):
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="ForkMind v0.6 OpenAI-Compatible Inference Server")
+    ap = argparse.ArgumentParser(description="ForkMind v0.7 OpenAI-Compatible Inference Server")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=18945)
     ap.add_argument("--model-dir", default=GLIMMER_DIR)
     ap.add_argument("--adapter-path", default=GLIMMER_LORA)
     ap.add_argument("--draft-model-dir", default=DEFAULT_DRAFT_DIR)
     ap.add_argument("--no-draft", action="store_true", help="Disable DFlash-2 speculative decoding")
+    ap.add_argument("--engram-adapter", default=str(DEFAULT_ENGRAM_ADAPTER))
+    ap.add_argument("--no-engram", action="store_true", help="Disable Zero-Copy Qwen4 PLE Engram")
     ap.add_argument("--knowledge-dir", default=None)
     args = ap.parse_args()
 
     adapter = args.adapter_path if args.adapter_path and os.path.exists(args.adapter_path) else None
     draft_dir = None if args.no_draft else (args.draft_model_dir if args.draft_model_dir and os.path.isdir(args.draft_model_dir) else None)
-    print(f"[ForkMind v0.6] Loading engine ({args.model_dir}) | DFlash-2={draft_dir or 'OFF'}...", flush=True)
-    state = ForkMindState(args.model_dir, adapter, args.knowledge_dir, draft_model_dir=draft_dir)
+    engram_path = None if args.no_engram else (args.engram_adapter if args.engram_adapter and os.path.isfile(args.engram_adapter) else None)
+    print(f"[ForkMind v0.7] Loading engine ({args.model_dir}) | DFlash-2={draft_dir or 'OFF'} | Engram={engram_path or 'OFF'}...", flush=True)
+    state = ForkMindState(args.model_dir, adapter, args.knowledge_dir, draft_model_dir=draft_dir, engram_adapter_path=engram_path)
     print(
-        f"[ForkMind v0.6] Ready in {state.engine.load_sec:.2f}s | DFlash-2={'ON' if state.engine.draft else 'OFF'} "
+        f"[ForkMind v0.7] Ready in {state.engine.load_sec:.2f}s | DFlash-2={'ON' if state.engine.draft else 'OFF'} "
+        f"| Engram={'ON (' + state.engine.engram.mode + ')' if state.engine.engram else 'OFF'} "
         f"| Cartridges={list(state.engine.cartridges.keys())} | UDR docs={state.index.N}",
         flush=True,
     )
-    print(f"[ForkMind v0.6] Listening on http://{args.host}:{args.port}/v1", flush=True)
+    print(f"[ForkMind v0.7] Listening on http://{args.host}:{args.port}/v1", flush=True)
     ThreadingHTTPServer((args.host, args.port), make_handler(state)).serve_forever()
 
 

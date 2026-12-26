@@ -127,14 +127,57 @@ class Qwen4PLEMmapBridge:
             else:
                 self._bytes[tid] = self.rec_tok.decode([tid], skip_special_tokens=False).encode("utf-8", errors="ignore")
 
+        self._dequant_cache: dict[tuple[int, int], np.ndarray] = {}
+        self._dequant_cache_max = 32768
+
     def _dequant_row(self, h: int, rid: int) -> np.ndarray:
+        key = (h, rid)
+        cached = self._dequant_cache.get(key)
+        if cached is not None:
+            return cached
         w_mm, s_mm, s_dt, b_mm, b_dt = self._mmaps[h]
         w_u32 = np.asarray(w_mm[rid], dtype=np.uint32)
         nibbles = ((w_u32[:, None] >> self.SHIFTS[None, :]) & np.uint32(0xF)).reshape(-1).astype(np.float32)
         s = self._to_f32(np.asarray(s_mm[rid]), s_dt)
         b = self._to_f32(np.asarray(b_mm[rid]), b_dt)
         gs = 128 // len(s)
-        return nibbles * np.repeat(s, gs) + np.repeat(b, gs)
+        row = nibbles * np.repeat(s, gs) + np.repeat(b, gs)
+        if len(self._dequant_cache) >= self._dequant_cache_max:
+            self._dequant_cache.clear()
+        self._dequant_cache[key] = row
+        return row
+
+    def _dequant_rows_batch(self, h: int, rids: np.ndarray) -> np.ndarray:
+        """Vectorized batch 4-bit dequantization for head `h` across unique `rids` with LRU cache."""
+        uniq, inv = np.unique(rids, return_inverse=True)
+        n_u = len(uniq)
+        u_rows = np.empty((n_u, 128), dtype=np.float32)
+        miss_pos = []
+        miss_rids = []
+        cache = self._dequant_cache
+        for idx_u, rid_val in enumerate(uniq):
+            rid_int = int(rid_val)
+            c = cache.get((h, rid_int))
+            if c is not None:
+                u_rows[idx_u] = c
+            else:
+                miss_pos.append(idx_u)
+                miss_rids.append(rid_int)
+        if miss_rids:
+            w_mm, s_mm, s_dt, b_mm, b_dt = self._mmaps[h]
+            m_idx = np.asarray(miss_rids, dtype=np.int64)
+            w_u32 = np.asarray(w_mm[m_idx], dtype=np.uint32)  # [M, 16]
+            nibbles = ((w_u32[:, :, None] >> self.SHIFTS[None, None, :]) & np.uint32(0xF)).reshape(len(miss_rids), 128).astype(np.float32)
+            s = self._to_f32(np.asarray(s_mm[m_idx]), s_dt)    # [M, n_g]
+            b = self._to_f32(np.asarray(b_mm[m_idx]), b_dt)    # [M, n_g]
+            gs = 128 // s.shape[1]
+            deq = nibbles * np.repeat(s, gs, axis=1) + np.repeat(b, gs, axis=1)
+            if len(cache) + len(miss_rids) > self._dequant_cache_max:
+                cache.clear()
+            for k, (idx_u, rid_int) in enumerate(zip(miss_pos, miss_rids)):
+                u_rows[idx_u] = deq[k]
+                cache[(h, rid_int)] = deq[k]
+        return u_rows[inv]
 
     def _donor_suffix_ids(self, rec_ids: Sequence[int], pos: int) -> tuple[bool, list[int]]:
         cur = int(rec_ids[pos])
@@ -159,7 +202,7 @@ class Qwen4PLEMmapBridge:
         return (len(dids) == 0), dids
 
     def gather_sequence(self, rec_ids: Sequence[int], tail_only: Optional[int] = None) -> tuple[np.ndarray, np.ndarray]:
-        """Gather [L, 2048] Qwen4 PLE rows for `rec_ids`.
+        """Gather [L, 2048] Qwen4 PLE rows for `rec_ids` using batch Rust tokenization + vectorized dequantization.
         If `tail_only` is set (e.g. `1` or `16` during decode/verify), computes ONLY the last `tail_only`
         positions using the preceding tokens in `rec_ids` as the causal UTF-8 context window!
         """
@@ -168,20 +211,73 @@ class Qwen4PLEMmapBridge:
         start_pos = T - L
         out = np.zeros((L, 2048), dtype=np.float32)
         valid = np.zeros(L, dtype=np.bool_)
+
+        # 1. Collect non-special UTF-8 causal windows and batch-encode in Rust (1 call instead of L!)
+        js: list[int] = []
+        texts: list[str] = []
+        special = self._special
+        bytes_map = self._bytes
+        win = self.window_tokens
         for j, pos in enumerate(range(start_pos, T)):
-            dead, dids = self._donor_suffix_ids(rec_ids, pos)
-            if dead or not dids:
+            cur = int(rec_ids[pos])
+            if cur in special:
+                continue
+            s0 = max(0, pos - win + 1)
+            chunks = []
+            for i in range(pos, s0 - 1, -1):
+                tid = int(rec_ids[i])
+                if tid in special:
+                    break
+                chunks.append(bytes_map.get(tid, b""))
+            if not chunks:
+                continue
+            raw = b"".join(reversed(chunks))
+            if not raw:
+                continue
+            txt = raw.decode("utf-8", errors="ignore")
+            if txt:
+                js.append(j)
+                texts.append(txt)
+
+        if not texts:
+            return out, valid
+
+        if len(texts) == 1:
+            enc_ids = [self.q4_tok.encode(texts[0], add_special_tokens=False).ids]
+        else:
+            enc_ids = [e.ids for e in self.q4_tok.encode_batch(texts, add_special_tokens=False)]
+
+        # 2. Compute 2-gram and 3-gram hashes for all valid positions
+        v_js: list[int] = []
+        h2_list: list[int] = []
+        h3_list: list[int] = []
+        m0, m1, m2 = self.MULTS
+        eos = self.EOS_ID
+        for j, dids in zip(js, enc_ids):
+            if not dids:
                 continue
             t0 = int(dids[-1])
-            t1 = int(dids[-2]) if len(dids) >= 2 else self.EOS_ID
-            t2 = int(dids[-3]) if len(dids) >= 3 else self.EOS_ID
-            h2 = ((t0 * self.MULTS[0]) ^ (t1 * self.MULTS[1])) & 0x7FFFFFFFFFFFFFFF
-            h3 = (h2 ^ (t2 * self.MULTS[2])) & 0x7FFFFFFFFFFFFFFF
-            for h in range(16):
-                hv = h2 if h < 8 else h3
-                rid = int(hv % self.SIZES[h])
-                out[j, h * 128 : (h + 1) * 128] = self._dequant_row(h, rid)
-            valid[j] = True
+            t1 = int(dids[-2]) if len(dids) >= 2 else eos
+            t2 = int(dids[-3]) if len(dids) >= 3 else eos
+            h2 = ((t0 * m0) ^ (t1 * m1)) & 0x7FFFFFFFFFFFFFFF
+            h3 = (h2 ^ (t2 * m2)) & 0x7FFFFFFFFFFFFFFF
+            v_js.append(j)
+            h2_list.append(h2)
+            h3_list.append(h3)
+
+        if not v_js:
+            return out, valid
+
+        v_idx = np.asarray(v_js, dtype=np.int64)
+        valid[v_idx] = True
+        h2_arr = np.asarray(h2_list, dtype=np.int64)
+        h3_arr = np.asarray(h3_list, dtype=np.int64)
+
+        # 3. Vectorized per-head dequantization (16 NumPy ops instead of 16 * L Python calls!)
+        for h in range(16):
+            hv = h2_arr if h < 8 else h3_arr
+            rids = hv % self.SIZES[h]
+            out[v_idx, h * 128 : (h + 1) * 128] = self._dequant_rows_batch(h, rids)
         return out, valid
 
 

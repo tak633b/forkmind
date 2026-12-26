@@ -276,7 +276,7 @@ def make_handler(state: ForkMindState):
                     "engram_stats": state.engine.engram.stats if state.engine.engram else {},
                     "rescue_stats": state.rescue.stats,
                     "prefix_cache_entries": len(state.engine.prefix_cache),
-                    "prefix_cache_lens": [len(k) for k in state.engine.prefix_cache.keys()],
+                    "prefix_cache_lens": [len(k[1]) if isinstance(k, tuple) and len(k) == 2 and isinstance(k[0], str) else len(k) for k in state.engine.prefix_cache.keys()],
                     "cartridges": list(state.engine.cartridges.keys()),
                     "udr_docs": state.index.N,
                 })

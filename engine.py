@@ -154,9 +154,9 @@ class ForkMindEngine:
                 self.draft = None
 
         self.cartridges: dict[str, KVSnapshot] = {}
-        # Cross-request LRU Prefix KV Cache: maps tuple(token_ids) -> KVSnapshot
-        self.prefix_cache: OrderedDict[tuple[int, ...], KVSnapshot] = OrderedDict()
-        self.max_prefix_entries = 16
+        # Cross-request LRU Prefix KV Cache: maps (engram_tag, tuple(token_ids)) -> KVSnapshot
+        self.prefix_cache: OrderedDict[tuple[str, tuple[int, ...]], KVSnapshot] = OrderedDict()
+        self.max_prefix_entries = 64
         self.kv_bits = int(kv_bits) if kv_bits in (4, 8) else None
         self.kv_group_size = int(kv_group_size)
         self.cache_dir = Path(cache_dir) if cache_dir else None
@@ -179,9 +179,15 @@ class ForkMindEngine:
         }
         self.load_sec = time.perf_counter() - t0
 
-    def _prefix_disk_paths(self, token_ids: list[int]) -> tuple[Path, Path]:
+    def _engram_cache_tag(self) -> str:
+        if self.engram is None or self.engram.mode == "off":
+            return "off"
+        return str(self.engram.mode)
+
+    def _prefix_disk_paths(self, token_ids: list[int], engram_tag: Optional[str] = None) -> tuple[Path, Path]:
+        etag = self._engram_cache_tag() if engram_tag is None else engram_tag
         h = hashlib.sha256(
-            f"{self._model_fingerprint}:".encode("utf-8") + np.asarray(token_ids, dtype=np.int32).tobytes()
+            f"{self._model_fingerprint}:{etag}:".encode("utf-8") + np.asarray(token_ids, dtype=np.int32).tobytes()
         ).hexdigest()[:20]
         return self.cache_dir / f"kv_{h}.safetensors", self.cache_dir / f"kv_{h}.json"
 
@@ -314,8 +320,9 @@ class ForkMindEngine:
         mx.eval(model.parameters())
         return model
 
-    def _put_prefix(self, token_ids: list[int], snap: KVSnapshot) -> None:
-        key = tuple(token_ids)
+    def _put_prefix(self, token_ids: list[int], snap: KVSnapshot, engram_tag: Optional[str] = None) -> None:
+        etag = self._engram_cache_tag() if engram_tag is None else engram_tag
+        key = (etag, tuple(token_ids))
         if key in self.prefix_cache:
             self.prefix_cache.move_to_end(key)
             return
@@ -330,17 +337,18 @@ class ForkMindEngine:
     ) -> tuple[KVSnapshot, int, int, float]:
         """Cross-request longest-prefix KV cache lookup + incremental prefill of ONLY the uncached tail.
 
-        Also caches the `system_boundary` snapshot so ALL residents/requests sharing the same system
-        prompt reuse it in ~0.14ms!
+        Keys include the active Engram mode (`off` | `entropy` | `always`) so toggling Engram never
+        returns a stale KV cache from a different mode.
         Returns: (snap, cached_tokens, new_prefill_tokens, prefill_sec).
         """
         t0 = time.perf_counter()
         n = len(token_ids)
         if n == 0:
             raise ValueError("Empty token_ids")
+        etag = self._engram_cache_tag()
 
         # 1. Exact full-prompt hit (0ms prefill!)
-        full_key = tuple(token_ids)
+        full_key = (etag, tuple(token_ids))
         if full_key in self.prefix_cache:
             self.prefix_cache.move_to_end(full_key)
             snap = self.prefix_cache[full_key]
@@ -348,13 +356,16 @@ class ForkMindEngine:
             self.stats["total_saved_prefill_tokens"] += n
             return snap, n, 0, time.perf_counter() - t0
 
-        # 2. Longest exact prefix match across all cached snapshots (must leave >=1 token or exact)
-        best_key: Optional[tuple[int, ...]] = None
+        # 2. Longest exact prefix match across all cached snapshots with matching engram_tag
+        best_key: Optional[tuple[str, tuple[int, ...]]] = None
         best_len = 0
         for k in self.prefix_cache.keys():
-            lk = len(k)
+            if k[0] != etag:
+                continue
+            ktoks = k[1]
+            lk = len(ktoks)
             if lk <= n and lk > best_len:
-                if tuple(token_ids[:lk]) == k:
+                if tuple(token_ids[:lk]) == ktoks:
                     best_len = lk
                     best_key = k
 

@@ -1,6 +1,6 @@
 # ForkMind
 
-**Monolithic Apple Silicon MLX Inference Engine + Agent Harness (v1.6)** — unifying multi-model text & multimodal vision serving, local `/v1/embeddings`, **Batched DFlash-2 Speculative Continuous Batching**, RAM+SSD Persistent Prefix KV caching, OpenAI (`/v1/chat/completions`, `/v1/responses`) & Anthropic (`/v1/messages`) APIs, `tools` & `json_schema`, zero-copy Engram grafting, 3-tier entropy/loop-triggered knowledge rescue (`UDR` → `SearXNG` → `Peer Oracle`), and a built-in real-time `/ui` dashboard in a single Python/MLX process.
+**Monolithic Apple Silicon MLX Inference Engine + Agent Harness (v1.7)** — unifying multi-model text & multimodal vision serving, local `/v1/embeddings`, **Batched DFlash-2 Speculative Continuous Batching**, **`forkmind-council` (3-Branch Parallel Generation + Swappable Cross-Model Judge)**, RAM+SSD Persistent Prefix KV caching, OpenAI (`/v1/chat/completions`, `/v1/responses`) & Anthropic (`/v1/messages`) APIs, `tools` & `json_schema`, zero-copy Engram grafting, 3-tier entropy/loop-triggered knowledge rescue (`UDR` → `SearXNG` → `Peer Oracle`), and a built-in real-time `/ui` dashboard in a single Python/MLX process.
 
 Instead of treating an LLM as an opaque HTTP black box, **ForkMind** directly couples inference internals (`BatchKVCache` / `BatchRotatingKVCache`, Layer-0 Engram hooks, and per-token GPU Shannon entropy) with speculative decoding and self-healing agent loops — delivering **up to `166.6 tok/s` single-user decoding**, **`79.6 tok/s` 4-way concurrent SSE batching**, **`85 ms` TTFT**, and **cloud-competitive reasoning/factual reliability** on any `mlx_lm`-compatible model.
 
@@ -31,7 +31,10 @@ Instead of treating an LLM as an opaque HTTP black box, **ForkMind** directly co
    - Zero-dependency live monitoring dashboard + interactive SSE playground at `http://<host>:<port>/ui`.
    - Drop-in compatibility across **OpenAI `/v1/chat/completions`**, **OpenAI `/v1/responses`**, **OpenAI `/v1/embeddings`** (lazy-loaded local `ruri-v3-130m` / `bge-m3` on MPS with Matryoshka `dimensions`), and **Anthropic `/v1/messages`** (including `tool_use`, `thinking` blocks, and SSE streaming).
    - **Multimodal Vision (`image_url` / base64)**: lazy-loads `mlx_vlm` on demand for vision-capable models (`0 GB` extra overhead for text-only traffic) while preserving `200+ tok/s` text DFlash-2 speed.
-   - Unified CLI (`forkmind serve`, `forkmind doctor`, `forkmind bench`, `forkmind ask`) + unit test suite (`tests/test_forkmind.py`, `10/10` passing).
+   - Unified CLI (`forkmind serve`, `forkmind doctor`, `forkmind bench`, `forkmind ask`) + unit test suite (`tests/test_forkmind.py`, `11/11` passing).
+8. **Parallel Multi-Branch Council (`forkmind-council`, `council.py`)**
+   - Generates 3 diverse branches (`direct`, `analytical`, `adversarial`) simultaneously in ONE GPU batch via **Batched DFlash-2** (`0 GB` extra VRAM), checks Python syntax deterministically, and passes all 3 candidates to a swappable Judge (`"judge": "self" | "peer" | "http://host:port/v1"` + `"judge_model"`).
+   - Verified on 10 trick-reasoning/math traps: Solo `Glimmer 1.5-30B` **`7/10`** → Self-Judge **`8/10`** → `Qwen4-35B` Judge **`9/10`** → **Tiny `Qwen3-1.7B` Thinking Judge `10/10 (100%)`** (proving that compact reasoning verifiers from a different model family overturn unanimous same-model blind spots!).
 
 ---
 

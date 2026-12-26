@@ -30,6 +30,7 @@ from compat_api import (
     openai_to_responses_response,
     responses_to_openai_request,
 )
+from council import ForkMindCouncil
 from dashboard import DASHBOARD_HTML
 from embeddings import ForkMindEmbedder
 from engine import DEFAULT_DRAFT_DIR, DEFAULT_ENGRAM_ADAPTER, ForkMindEngine, GLIMMER_DIR, GLIMMER_LORA
@@ -131,6 +132,7 @@ class ForkMindState:
         self.embedder = ForkMindEmbedder(model_path=embed_model)
         self.vision = ForkMindVision(model_dir=model_dir, profile=self.profile)
         self.scheduler = ContinuousBatchScheduler(self.engine, max_batch_size=max_batch_size)
+        self.council = ForkMindCouncil(self.engine, self.scheduler, default_peer=self.peer)
 
     def add_knowledge_dir(self, folder: str) -> int:
         new_docs = load_knowledge_dir(folder)
@@ -157,7 +159,7 @@ def classify_prompt(prompt: str) -> str:
 def make_handler(state: ForkMindState):
     primary_id = state.served_model_name
     model_ids = [primary_id]
-    for alias in ("forkmind", "forkmind-fast", "forkmind-engram", "forkmind-udr", "forkmind-deep"):
+    for alias in ("forkmind", "forkmind-fast", "forkmind-engram", "forkmind-udr", "forkmind-deep", "forkmind-council"):
         if alias not in model_ids:
             model_ids.append(alias)
     MODELS = [{"id": mid, "object": "model", "owned_by": "forkmind"} for mid in model_ids]
@@ -193,7 +195,7 @@ def make_handler(state: ForkMindState):
             if self.path == "/health":
                 self._send_json(200, {
                     "status": "ok",
-                    "engine": "ForkMind-v1.6",
+                    "engine": "ForkMind-v1.7",
                     "served_model": primary_id,
                     "model_family": state.profile.family,
                     "model_type": state.profile.model_type,
@@ -209,6 +211,7 @@ def make_handler(state: ForkMindState):
                     "vision_supported": state.vision.supported,
                     "embed_stats": state.embedder.stats,
                     "vision_stats": state.vision.stats,
+                    "council_stats": state.council.stats,
                     "active_batch_size": state.scheduler.active_batch_size,
                     "queue_depth": state.scheduler.queue_depth,
                     "batch_stats": state.scheduler.stats,
@@ -222,7 +225,7 @@ def make_handler(state: ForkMindState):
                 self._send_json(200, {"object": "list", "data": MODELS})
             elif self.path == "/v1/stats":
                 self._send_json(200, {
-                    "engine": "ForkMind-v1.6",
+                    "engine": "ForkMind-v1.7",
                     "served_model": primary_id,
                     "model_family": state.profile.family,
                     "dflash_enabled": state.engine.draft is not None,
@@ -444,6 +447,43 @@ def make_handler(state: ForkMindState):
             cid = f"chatcmpl-{uuid.uuid4().hex[:12]}"
             created = int(time.time())
             t0 = time.perf_counter()
+
+            if model_id == "forkmind-council":
+                judge_spec = str(body.get("judge_url") or body.get("judge") or "peer")
+                judge_model = body.get("judge_model")
+                n_branches = int(body.get("n_branches", 3))
+                text, c_meta = state.council.solve(
+                    messages=messages,
+                    max_tokens=max_tokens,
+                    n_branches=n_branches,
+                    judge_spec=judge_spec,
+                    judge_model=judge_model,
+                    priority=priority,
+                )
+                comp_tokens = len(state.engine.tok.encode(text, add_special_tokens=False))
+                prompt_tokens = len(format_chat_with_boundary(state.engine.tok, state.profile, messages, enable_think=False)[0])
+                usage_c = {
+                    "prompt_tokens": prompt_tokens,
+                    "completion_tokens": comp_tokens,
+                    "total_tokens": prompt_tokens + comp_tokens,
+                    "prompt_tokens_details": {"cached_tokens": 0},
+                }
+                if stream:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.end_headers()
+                    self._send_sse({"id": cid, "object": "chat.completion.chunk", "created": created, "model": model_id, "choices": [{"index": 0, "delta": {"role": "assistant", "content": text}, "finish_reason": "stop"}], "usage": usage_c, "forkmind_meta": c_meta})
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
+                    return
+                self._send_json(200, {
+                    "id": cid, "object": "chat.completion", "created": created, "model": model_id,
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": "stop"}],
+                    "usage": usage_c,
+                    "forkmind_meta": c_meta,
+                })
+                return
 
             # Direct batched/speculative path (Continuous Batching + Prefix KV + DFlash-2 + Streaming Lookahead Rescue)
             use_direct_fast = (

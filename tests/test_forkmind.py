@@ -14,6 +14,7 @@ from compat_api import (
     openai_to_responses_response,
     responses_to_openai_request,
 )
+from council import _check_python_syntax, build_judge_messages
 from dashboard import DASHBOARD_HTML
 from embeddings import ForkMindEmbedder
 from profiles import ModelProfile, clean_model_output
@@ -157,3 +158,18 @@ def test_vision_message_detection_and_extract():
 def test_embedder_pretty_name():
     assert ForkMindEmbedder._pretty_name("/x/models--cl-nagoya--ruri-v3-130m/snapshots/abc") == "cl-nagoya/ruri-v3-130m"
     assert ForkMindEmbedder._pretty_name("/x/models--BAAI--bge-m3/snapshots/abc") == "BAAI/bge-m3"
+
+
+def test_council_judge_prompt_and_syntax():
+    assert _check_python_syntax("```python\ndef f(x): return x + 1\n```") is True
+    assert _check_python_syntax("```python\ndef f(x) return x\n```") is False
+    msgs = build_judge_messages(
+        [{"role": "user", "content": "What is 17*19?"}],
+        [
+            {"role": "direct", "text": "323", "py_syntax": None},
+            {"role": "analytical", "text": "323", "py_syntax": None},
+            {"role": "adversarial", "text": "323", "py_syntax": None},
+        ],
+    )
+    assert msgs[0]["role"] == "system"
+    assert "Candidate 1" in msgs[1]["content"] and "Candidate 3" in msgs[1]["content"]

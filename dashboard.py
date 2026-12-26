@@ -147,6 +147,7 @@ DASHBOARD_HTML = r"""<!doctype html>
         <option value="forkmind-engram">forkmind-engram</option>
         <option value="forkmind-udr">forkmind-udr</option>
         <option value="forkmind-deep">forkmind-deep</option>
+        <option value="forkmind-council">forkmind-council (3x + Judge)</option>
       </select>
       <select id="sel-prio">
         <option value="high">priority: high</option>

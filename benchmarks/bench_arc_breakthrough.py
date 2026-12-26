@@ -70,8 +70,8 @@ def get_vision_caption(task: dict) -> str:
         return ""
 
 
-def _call_worker(spec: tuple, messages: list[dict], task: dict) -> dict:
-    name, url, mid, temp, effort, budget, max_toks = spec
+def _call_worker_with_msgs(spec: tuple, task: dict) -> dict:
+    name, url, mid, temp, effort, budget, max_toks, messages = spec
     client = PeerOracleClient(url, model_id=mid, timeout_sec=95.0)
     ans = client.query(
         messages,
@@ -99,6 +99,11 @@ def solve_arc_task(task: dict, max_rounds: int = 3) -> dict:
     perc_2d = analyze_arc_task_2d(task)
     vis_cap = get_vision_caption(task)
 
+    raw_msgs = [
+        {"role": "system", "content": "You are an ARC-AGI grandmaster program synthesizer. Derive the exact general 2D transformation rule and write bug-free Python `def transform(grid)`."},
+        {"role": "user", "content": raw_prompt},
+    ]
+
     enriched_prompt = (
         raw_prompt
         + "\n\n" + perc_2d
@@ -106,21 +111,21 @@ def solve_arc_task(task: dict, max_rounds: int = 3) -> dict:
         + "\n\nUse BOTH the exact grids and the 2D object/diff summary above to derive the EXACT general rule. "
         + "Return ONLY a clean, self-contained ```python ... ``` block implementing `def transform(grid: list[list[int]]) -> list[list[int]]:`."
     )
-
-    r1_specs = [
-        ("glimmer_t0", FORKMIND_URL, "forkmind-fast", 0.0, "none", 1024, 1024),
-        ("qwen4_auto0", QWEN4_URL, QWEN4_ID, 0.0, "auto", 3072, 1280),
-        ("qwen4_auto35", QWEN4_URL, QWEN4_ID, 0.35, "auto", 3072, 1280),
-        ("neutrino2", NEUTRINO_URL, NEUTRINO_ID, 0.0, "low", 2560, 1536),
-        ("smolswarm_0", SWARM_URL, SWARM_ID, 0.0, "none", 1024, 1280),
-        ("smolswarm_6", SWARM_URL, SWARM_ID, 0.6, "none", 1024, 1280),
+    vis_msgs = [
+        {"role": "system", "content": "You are an ARC-AGI grandmaster program synthesizer. Derive the exact general 2D transformation rule and write bug-free Python `def transform(grid)`."},
+        {"role": "user", "content": enriched_prompt},
     ]
-    r2_specs = [
-        ("r2_qwen4_0", QWEN4_URL, QWEN4_ID, 0.0, "auto", 3072, 1280),
-        ("r2_qwen4_4", QWEN4_URL, QWEN4_ID, 0.4, "auto", 3072, 1280),
-        ("r2_neutrino2", NEUTRINO_URL, NEUTRINO_ID, 0.0, "low", 2560, 1536),
-        ("r2_smolswarm_3", SWARM_URL, SWARM_ID, 0.3, "none", 1024, 1280),
-        ("r2_smolswarm_8", SWARM_URL, SWARM_ID, 0.8, "none", 1024, 1280),
+
+    # Dual-View Round 1: half clean raw-grid branches + half Vision+2D perception branches!
+    r1_specs = [
+        ("raw_glimmer", FORKMIND_URL, "forkmind-fast", 0.0, "none", 1024, 1024, raw_msgs),
+        ("raw_qwen4", QWEN4_URL, QWEN4_ID, 0.0, "auto", 3072, 1280, raw_msgs),
+        ("raw_neutrino2", NEUTRINO_URL, NEUTRINO_ID, 0.0, "low", 2560, 2048, raw_msgs),
+        ("raw_smolswarm", SWARM_URL, SWARM_ID, 0.5, "none", 1024, 1280, raw_msgs),
+        ("vis_qwen4", QWEN4_URL, QWEN4_ID, 0.35, "auto", 3072, 1280, vis_msgs),
+        ("vis_neutrino2", NEUTRINO_URL, NEUTRINO_ID, 0.0, "low", 2560, 1536, vis_msgs),
+        ("vis_smolswarm0", SWARM_URL, SWARM_ID, 0.0, "none", 1024, 1280, vis_msgs),
+        ("vis_smolswarm6", SWARM_URL, SWARM_ID, 0.6, "none", 1024, 1280, vis_msgs),
     ]
 
     all_cands: list[dict] = []
@@ -129,10 +134,6 @@ def solve_arc_task(task: dict, max_rounds: int = 3) -> dict:
 
     for rnd in range(1, max_rounds + 1):
         if rnd == 1:
-            msgs = [
-                {"role": "system", "content": "You are an ARC-AGI grandmaster program synthesizer. Derive the exact general 2D transformation rule and write bug-free Python `def transform(grid)`."},
-                {"role": "user", "content": enriched_prompt},
-            ]
             specs = r1_specs
         else:
             # Evolutionary Elitism: show Top-2 best parents + exact failing train-grid diffs!
@@ -141,7 +142,7 @@ def solve_arc_task(task: dict, max_rounds: int = 3) -> dict:
                 f"--- Best Attempt #{i+1} ({c['name']}: train={c['exact']}/{c['n_train']}, pix={c['pix']:.2f}, err={c['err']}) ---\n```python\n{c['code'][:1200]}\n```"
                 for i, c in enumerate(elites) if c["code"]
             )
-            msgs = [
+            r2_msgs = [
                 {
                     "role": "system",
                     "content": (
@@ -158,10 +159,16 @@ def solve_arc_task(task: dict, max_rounds: int = 3) -> dict:
                     ),
                 },
             ]
-            specs = r2_specs
+            specs = [
+                ("r2_qwen4_0", QWEN4_URL, QWEN4_ID, 0.0, "auto", 3072, 1280, r2_msgs),
+                ("r2_qwen4_4", QWEN4_URL, QWEN4_ID, 0.4, "auto", 3072, 1280, r2_msgs),
+                ("r2_neutrino2", NEUTRINO_URL, NEUTRINO_ID, 0.0, "low", 2560, 1536, r2_msgs),
+                ("r2_smolswarm_3", SWARM_URL, SWARM_ID, 0.3, "none", 1024, 1280, r2_msgs),
+                ("r2_smolswarm_8", SWARM_URL, SWARM_ID, 0.8, "none", 1024, 1280, r2_msgs),
+            ]
 
         with ThreadPoolExecutor(max_workers=len(specs)) as pool:
-            batch = list(pool.map(lambda s: _call_worker(s, msgs, task), specs))
+            batch = list(pool.map(lambda s: _call_worker_with_msgs(s, task), specs))
 
         all_cands.extend(batch)
         best = max(all_cands, key=lambda c: (c["exact"], c["pix"]))

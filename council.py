@@ -431,44 +431,53 @@ class ForkMindCouncil:
                             "candidate_roles": [x["role"] for x in candidates],
                         }
 
-            # Round 2: SmolSwarm-Style Shared Blackboard Peer-Review Repair (when bb_rounds >= 2 and none passed!)
+            # Round 2..bb_rounds: SmolSwarm-Style Multi-Round Evolutionary Shared Blackboard Repair!
             if bb_rounds >= 2 and verify_script:
-                self.stats["council_blackboard_repairs"] += 1
                 user_q = ""
                 for m in reversed(messages):
                     if m.get("role") == "user":
                         user_q = str(m.get("content", ""))
                         break
-                board_lines = []
-                for c in candidates[:6]:
-                    vmsg = c.get("verify_msg", "")
-                    snippet = c["text"][:1100]
-                    board_lines.append(f"=== {c['role']} [verify=FAIL: {vmsg}] ===\n{snippet}")
-                board_text = "\n\n".join(board_lines)
-                r2_msgs = [
-                    {
-                        "role": "system",
-                        "content": (
-                            "You are collaborating on a Shared Blackboard with multiple specialist models. "
-                            "All Round-1 attempts failed verification (exact errors shown below). "
-                            "Diagnose the root flaw across the failed attempts, derive the correct general rule, "
-                            "and output ONLY a single corrected ```python ... ``` code block."
-                        ),
-                    },
-                    {
-                        "role": "user",
-                        "content": f"Original Task:\n{user_q}\n\nShared Blackboard (Round 1 + Verification Errors):\n{board_text}\n\nProvide the corrected ```python ... ``` solution:",
-                    },
-                ]
                 repair_workers = []
                 if self.swarm_peer is not None:
-                    repair_workers.append(("bb:smolswarm", self.swarm_peer, "none", 0.3))
+                    repair_workers.append(("bb:smolswarm", self.swarm_peer, "none", 0.35))
                 if self.reasoning_peer is not None:
                     repair_workers.append(("bb:qwen4_auto", self.reasoning_peer, "auto", 0.0))
                 if self.default_peer is not None:
-                    repair_workers.append(("bb:neutrino2", self.default_peer, "none", 0.0))
+                    repair_workers.append(("bb:neutrino2", self.default_peer, "low", 0.0))
 
-                if repair_workers:
+                for rnd in range(2, min(bb_rounds, 4) + 1):
+                    if not repair_workers:
+                        break
+                    self.stats["council_blackboard_repairs"] += 1
+                    # Evolutionary Elitism: prioritize syntax-valid candidates with most informative feedback
+                    elites = sorted(
+                        candidates,
+                        key=lambda x: (1 if x.get("py_syntax") else 0, len(x.get("text", "")) > 40),
+                        reverse=True,
+                    )[:4]
+                    board_lines = []
+                    for c in elites:
+                        vmsg = c.get("verify_msg", "")
+                        snippet = c["text"][:1200]
+                        board_lines.append(f"=== {c['role']} [verify=FAIL: {vmsg}] ===\n{snippet}")
+                    board_text = "\n\n".join(board_lines)
+                    r2_msgs = [
+                        {
+                            "role": "system",
+                            "content": (
+                                f"You are collaborating on a Shared Blackboard (Evolutionary Round {rnd}) with specialist models. "
+                                "All previous attempts failed verification (exact errors shown below). "
+                                "Diagnose the root flaw across the failed attempts, derive the correct general rule, "
+                                "and output ONLY a single corrected ```python ... ``` code block."
+                            ),
+                        },
+                        {
+                            "role": "user",
+                            "content": f"Original Task:\n{user_q}\n\nShared Blackboard (Round {rnd - 1} + Verification Errors):\n{board_text}\n\nProvide the corrected ```python ... ``` solution:",
+                        },
+                    ]
+
                     def _run_r2(item):
                         rname, client, reff, rtemp = item
                         ans = client.query(
@@ -482,7 +491,7 @@ class ForkMindCouncil:
                             return None
                         vp, vmsg = _verify_python_candidate(ans, verify_script=verify_script)
                         return {
-                            "role": rname,
+                            "role": f"r{rnd}_{rname}",
                             "text": ans,
                             "tokens": len(ans) // 4,
                             "py_syntax": _check_python_syntax(ans),
@@ -503,8 +512,9 @@ class ForkMindCouncil:
                                 "branches": len(candidates),
                                 "verified_fastpath": True,
                                 "blackboard_repaired": True,
+                                "repair_round": rnd,
                                 "winner_role": rc["role"],
-                                "judge": "verifier_r2",
+                                "judge": f"verifier_r{rnd}",
                                 "stage1_sec": t_s1,
                                 "stage2_sec": 0.0,
                                 "elapsed_sec": t_s1,

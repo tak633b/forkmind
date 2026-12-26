@@ -91,7 +91,7 @@ DASHBOARD_HTML = r"""<!doctype html>
     <div class="brand">
       <div class="dot" id="dot"></div>
       <div>
-        <h1>ForkMind <span id="ver" class="accent">v1.5</span></h1>
+        <h1>ForkMind <span id="ver" class="accent">v2.0</span></h1>
         <div class="sub" id="model-info">Connecting...</div>
       </div>
     </div>
@@ -129,6 +129,19 @@ DASHBOARD_HTML = r"""<!doctype html>
       <div class="val" id="k-queue">0 queued</div>
       <div class="meta" id="m-queue">jumps=0 | done=0</div>
     </div>
+    <div class="card">
+      <div class="label">4-Model Swarm Council</div>
+      <div class="val accent" id="k-council">0 runs</div>
+      <div class="meta" id="m-council">judge=- | swarm=-</div>
+    </div>
+    <div class="card">
+      <div class="label" style="display:flex; justify-content:space-between; align-items:center;">
+        <span>MemT / Sleep Memory</span>
+        <button id="btn-sleep" style="padding:3px 9px; font-size:11px; border-radius:6px;">Run Sleep</button>
+      </div>
+      <div class="val green" id="k-mem">0 cards</div>
+      <div class="meta" id="m-mem">pending=0 | sleeps=0</div>
+    </div>
   </section>
 
   <section class="play">
@@ -147,8 +160,16 @@ DASHBOARD_HTML = r"""<!doctype html>
         <option value="forkmind-engram">forkmind-engram</option>
         <option value="forkmind-udr">forkmind-udr</option>
         <option value="forkmind-deep">forkmind-deep</option>
-        <option value="forkmind-council">forkmind-council (3x + Judge)</option>
+        <option value="forkmind-council">forkmind-council (Swarm)</option>
       </select>
+      <select id="sel-preset">
+        <option value="auto" selected>preset: auto</option>
+        <option value="fast">preset: fast</option>
+        <option value="code">preset: code</option>
+        <option value="verify">preset: verify</option>
+        <option value="lite">preset: lite (10.5GB)</option>
+      </select>
+      <label class="sub"><input id="chk-mem" type="checkbox" /> use_memory</label>
       <select id="sel-prio">
         <option value="high">priority: high</option>
         <option value="normal" selected>priority: normal</option>
@@ -190,6 +211,9 @@ async function poll() {
       ["Engram", d.engram_enabled],
       ["SearXNG", Boolean(d.search_url)],
       ["Peer", Boolean(d.peer_oracle)],
+      ["Judge", Boolean(d.council_judge && d.council_judge !== "self")],
+      ["Swarm", Boolean(d.swarm_peer)],
+      ["MemT", Boolean(d.memory_stats)],
       ["SSD-KV", Boolean(d.cache_dir)],
       ["Embed", Boolean(d.embed_model)],
       ["Vision", Boolean(d.vision_supported)],
@@ -223,8 +247,35 @@ async function poll() {
 
     $("k-queue").textContent = `${d.queue_depth || 0} queued`;
     $("m-queue").textContent = `jumps=${bs.priority_jumps || 0} | done=${fmtNum(bs.total_jobs_completed)}`;
+
+    const cs = d.council_stats || {};
+    $("k-council").textContent = `${fmtNum(cs.council_runs)} runs`;
+    $("m-council").textContent = `judge=${d.council_judge || "self"} | swarm=${d.swarm_peer || "off"} | fast=${cs.council_verified_fastpaths || 0}`;
+
+    const ms = d.memory_stats || {};
+    $("k-mem").textContent = `${fmtNum(ms.cards_total)} cards`;
+    $("m-mem").textContent = `pending=${ms.episodes_pending || 0} | sleeps=${ms.sleep_runs || 0} | recalls=${ms.recalls || 0}`;
   } catch (e) {
     $("dot").style.background = "var(--red)";
+  }
+}
+
+async function runSleep() {
+  $("btn-sleep").disabled = true;
+  $("out-meta").textContent = "Running MemT/Sleep consolidation...";
+  try {
+    const r = await fetch("/v1/memory/sleep", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ force: false }),
+    });
+    const d = await r.json();
+    $("out-meta").textContent = `Sleep: status=${d.status} | consolidated=${d.episodes_consolidated || 0} | cards=${d.cards_total || 0} | ${d.elapsed_sec || 0}s`;
+  } catch (e) {
+    $("out-meta").textContent = `Sleep error: ${e}`;
+  } finally {
+    $("btn-sleep").disabled = false;
+    poll();
   }
 }
 
@@ -242,14 +293,26 @@ async function sendPrompt() {
       headers: { "Content-Type": "application/json", "X-ForkMind-Priority": $("sel-prio").value },
       body: JSON.stringify({
         model: $("sel-model").value,
+        preset: $("sel-model").value === "forkmind-council" ? $("sel-preset").value : undefined,
+        use_memory: $("chk-mem").checked,
         messages: [{ role: "user", content: prompt }],
         max_tokens: Number($("inp-max").value) || 256,
         temperature: 0.0,
-        stream: true,
+        stream: $("sel-model").value !== "forkmind-council",
         engram: $("sel-engram").value,
         rescue: $("sel-rescue").value,
       }),
     });
+    const ct = resp.headers.get("content-type") || "";
+    if (ct.includes("application/json")) {
+      const obj = await resp.json();
+      const txt = obj.choices && obj.choices[0] && obj.choices[0].message && obj.choices[0].message.content || JSON.stringify(obj);
+      $("out-box").textContent = txt;
+      const elapsed = ((performance.now() - t0) / 1000).toFixed(2);
+      const fm = obj.forkmind_meta || obj.forkmind_council || {};
+      $("out-meta").textContent = `elapsed=${elapsed}s | preset=${fm.preset || "-"} | judge=${fm.judge || "-"} | branches=${fm.branches || "-"}`;
+      return;
+    }
     const reader = resp.body.getReader();
     const dec = new TextDecoder();
     let buf = "";
@@ -286,6 +349,7 @@ async function sendPrompt() {
 }
 
 $("btn-send").addEventListener("click", sendPrompt);
+$("btn-sleep").addEventListener("click", runSleep);
 $("inp-prompt").addEventListener("keydown", (e) => {
   if ((e.metaKey || e.ctrlKey) && e.key === "Enter") sendPrompt();
 });

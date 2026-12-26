@@ -16,8 +16,15 @@ from rescue import PeerOracleClient
 
 BRANCH_PROFILES = [
     ("direct", 0.0, "Solve the user's request directly, accurately, and concisely."),
-    ("analytical", 0.35, "Solve step by step from first principles and double-check every intermediate calculation or logic step."),
-    ("adversarial", 0.55, "Watch out for subtle edge cases, traps, and off-by-one or logical fallacies before giving your final answer."),
+    ("analytical", 0.30, "Solve step by step from first principles and double-check every intermediate calculation or logic step."),
+    ("adversarial", 0.50, "Watch out for subtle edge cases, traps, and off-by-one or logical fallacies before giving your final answer."),
+    ("algebraic", 0.40, "Formalize the problem with explicit variables, equations, or invariants before computing the answer."),
+    ("constructive", 0.55, "Test your reasoning on small concrete examples first, then generalize to the full problem."),
+    ("code_minded", 0.35, "Think like a competitive programmer: check boundary conditions, empty/negative cases, and exact complexity."),
+    ("backward", 0.60, "Work backward from the target condition and verify that your proposed answer satisfies every constraint."),
+    ("minimalist", 0.25, "Eliminate redundant assumptions and derive the cleanest, shortest airtight proof or implementation."),
+    ("skeptic", 0.70, "Assume the most obvious intuitive answer is a trap; actively search for a counterexample before answering."),
+    ("creative", 0.80, "Use an alternative representation or decomposition that avoids common pitfalls."),
 ]
 
 
@@ -48,11 +55,29 @@ def build_judge_messages(
             user_q = str(m.get("content", ""))
             break
 
+    # Vote-grouped deduplication so N=2..10 stays crisp and gives the Judge explicit vote counts + diversity!
+    grouped: dict[str, dict[str, Any]] = {}
+    order: list[str] = []
+    for c in candidates:
+        key = _normalize_short(c["text"])[:200]
+        if key not in grouped:
+            grouped[key] = {"count": 1, "roles": [c["role"]], "text": c["text"], "py_syntax": c.get("py_syntax")}
+            order.append(key)
+        else:
+            grouped[key]["count"] += 1
+            grouped[key]["roles"].append(c["role"])
+
+    order.sort(key=lambda k: -grouped[k]["count"])
+    total_n = len(candidates)
     dossier_lines = []
-    for idx, c in enumerate(candidates, 1):
-        syn = c.get("py_syntax")
+    for idx, k in enumerate(order[:8], 1):
+        g = grouped[k]
+        syn = g["py_syntax"]
         syn_tag = "" if syn is None else f" [python_syntax={'OK' if syn else 'ERROR'}]"
-        dossier_lines.append(f"--- Candidate {idx} ({c['role']}){syn_tag} ---\n{c['text']}")
+        body = g["text"] if len(g["text"]) <= 900 else g["text"][:900] + "\n...[truncated]"
+        dossier_lines.append(
+            f"--- Option {idx} ({g['count']}/{total_n} branches: {', '.join(g['roles'][:3])}){syn_tag} ---\n{body}"
+        )
     dossier = "\n\n".join(dossier_lines)
 
     return [
@@ -60,10 +85,10 @@ def build_judge_messages(
             "role": "system",
             "content": (
                 "You are an impartial, rigorous verification judge. "
-                "You are given a user's question and 3 independent candidate answers generated in parallel. "
-                "Verify every calculation, logical step, fact, and edge case across the 3 candidates. "
-                "If candidates disagree, determine which one is actually correct (or synthesize the true answer if all have minor flaws). "
-                "Output ONLY the final verified answer cleanly in the same language as the user's question — do not mention 'Candidate 1/2/3'."
+                f"You are given a user's question and {total_n} independent candidate answers generated in parallel (grouped by agreement). "
+                "Verify every calculation, logical step, fact, and edge case across the options. "
+                "Do NOT blindly trust majority vote if a minority option avoids a trap or edge case. "
+                "Output ONLY the final verified answer cleanly in the same language as the user's question — do not mention 'Option 1/2/3'."
             ),
         },
         {

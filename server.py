@@ -832,7 +832,7 @@ def main() -> None:
     ap.add_argument("--cache-dir", default=None, help="Optional SSD directory for persistent Prefix KV Cache across restarts")
     ap.add_argument("--kv-bits", type=int, default=None, choices=[4, 8], help="Optional KV cache quantization bits (4 or 8)")
     ap.add_argument("--embed-model", default=None, help="Optional local embedding model path for /v1/embeddings")
-    ap.add_argument("--max-batch-size", type=int, default=8, help="Max concurrent GPU batch size (Continuous Batching)")
+    ap.add_argument("--max-batch-size", type=int, default=12, help="Max concurrent GPU batch size (Continuous Batching)")
     ap.add_argument("--knowledge-dir", default=None)
     args = ap.parse_args()
 

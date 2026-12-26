@@ -172,4 +172,4 @@ def test_council_judge_prompt_and_syntax():
         ],
     )
     assert msgs[0]["role"] == "system"
-    assert "Candidate 1" in msgs[1]["content"] and "Candidate 3" in msgs[1]["content"]
+    assert "Option 1" in msgs[1]["content"] and "3/3 branches" in msgs[1]["content"]

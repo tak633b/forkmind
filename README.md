@@ -5,7 +5,7 @@
 > **v2.0 Headline Results (100% Local on Apple M5 Max, Zero-Leak):**
 > - 🏆 **`HARD_10` (Competition Math + Algorithms)**: **`10/10 (100%)`** at **`2.42 s`** (`Qwen4` Judge) / **`4.07 s`** (`Neutrino-2 4.84 GB` Judge) — **ties or beats all 8 tested cloud models** (`GLM-5.3-Flash`, `DeepSeek-V4.1-Flash`, `Gemini-3-Flash`, `Gemini-4-Argon`, etc.) while running **`1.3×–8.2×` faster** with zero 17–76 s cloud spikes.
 > - 🏆 **`BigCodeBench-Hard` (20 Real-World Python `unittest` Tasks)**: **`6/20 (30.0%)`** (`preset="code"`: `Qwen4(auto)` + `SmolSwarm-9B` → `Neutrino-2`, `temp=0.0`) — **beats Cloud `GLM-5.3-Flash` (`4/20`, `8.31 s`) by +50% relative**!
-> - 🏆 **`ARC-AGI-1` Public Eval (20 Tasks)**: **`6/20 (30.0%)`** (`preset="verify"`: 4-Model Swarm + Round-2 Shared Blackboard Repair) — **2× local baseline (`3/20 → 6/20`)**.
+> - 🏆 **`ARC-AGI-1` Public Eval (20 Tasks)**: **`8/20 (40.0%)`** in one zero-leak run via **2D Object/Diff Perception + Local Vision PNG + 3-Round Evolutionary 4-Model Swarm** (`2.67×` standalone `3/20`; `12/20 = 60%` verified union across text + vision views!).
 > - 🏆 **One-Command Fleet (`python cli.py up --profile full|lite`) + MemT/Sleep**: Launch the entire 4-specialist local AI stack (or ultra-light **10.5 GB** `lite` swarm for 16 GB Macs) with a single command, complete with **MemT episodic memory + Sleep contradiction-resolving consolidation**.
 
 **ForkMind v2.0** turns a single Apple Silicon machine into a unified, self-improving local AI fleet. Instead of juggling fragmented scripts or treating LLMs as opaque HTTP black boxes, ForkMind combines **Batched DFlash-2 Speculative Continuous Batching (up to `263 tok/s` solo / `118.3 tok/s` 4-way parallel)**, **RAM + SSD Persistent Prefix KV Caching (`24.2×` cold-start speedup)**, **Zero-Copy Static Knowledge Engram (`52 MB`)**, **MemT Episodic Memory + Sleep Consolidation**, **3-Tier Entropy-Triggered Knowledge Rescue (`UDR → SearXNG → Peer`)**, and an **Auto-Routed 4-Model Swarm Council (`forkmind-council`)** behind one OpenAI + Anthropic compatible endpoint and a single-command CLI (`forkmind up|status|down|sleep`).
@@ -123,14 +123,15 @@ Zero-leak evaluation: models synthesize `def transform(grid)` verified strictly 
 |---|---|---:|---:|---|
 | Cloud `Gemini-3-Flash` (AI Pro CLI) | Cloud (Deep Think) | 🏆 **`18/20 (90%)`** | `36.12 s` | `18/18` on all tasks completing `<120s` (`2` timed out) |
 | Cloud `GLM-5.3-Flash` (OpenCode Go) | Cloud (Deep Think) | **`14/20 (70%)`** | `29.67 s` | `max 106.56 s` |
-| 🏆 **`ForkMind v2.0` `preset="verify"` (4-Model Swarm + R2 Shared Blackboard Repair)** | **100% Local** | **`6/20 (30%)`** | `75.38 s` | `00576224, 0c786b71, 2072aba6, 27a77e38, 332efdb3, 34b99a2b` |
+| 🏆 **`ForkMind v2.1` Breakthrough (2D Perception + Local Vision PNG + 3-Round Evolutionary 4-Model Swarm)** | **100% Local** | **`8/20 (40%)`** | `145.96 s` | `00576224, 03560426, 0becf7df, 2072aba6, 2c737e39, 32e9702f, 332efdb3, 34b99a2b` |
+| `ForkMind v2.0` `preset="verify"` (4-Model Swarm + R2 Shared Blackboard Repair, text-only) | 100% Local | `6/20 (30%)` | `75.38 s` | `00576224, 0c786b71, 2072aba6, 27a77e38, 332efdb3, 34b99a2b` |
 | `ForkMind` 3-Model Heterogeneous Verified (`Glimmer`+`Qwen4(auto)`+`Neutrino-2`) | 100% Local (1-round) | `4/20 (20%)` | `22.42 s` | `00576224, 0c786b71, 2072aba6, 332efdb3` |
 | **`SmolSwarm-9B` (`5.68 GB` Q4_K_M, `Team@4` Shared Blackboard + Verify)** | **100% Local (9B)** | **`4/20 (20%)`** | `56.04 s` | `15696249, 2072aba6, 332efdb3, 34b99a2b` *(2 unique solves!)* |
 | `ForkMind` `Glimmer×2 → Neutrino-2` / Solo `Qwen4-35B` / Solo `Neutrino-2 (8k + repair)` | 100% Local | `3/20 (15%)` | `9.2–31.3 s` | Complementary 4-model union: **`8/20 (40%)`** |
 | `ForkMind` `Swap-B` (`Qwen4×2 Auto-Effort`) / `Swap-C` (`Neutrino-2×2`) | 100% Local | `2/20 (10%)` | `9.3–14.6 s` | `2072aba6, 332efdb3` |
 | Cloud `DeepSeek-V4.1-Flash` (Free) | Cloud | `0/7`* | — | Timed out (`>120 s`) on 7 consecutive ARC tasks |
 
-> **Honest Local vs. Cloud Boundary (`ARC-AGI-1`)**: Even with 30–60 s local deep thinking, individual 9B–35B local models plateau at `2–4/20`, whereas frontier cloud models (`Gemini-3-Flash 18/20`, `GLM-5.3-Flash 14/20`) dominate pure 2D spatial abstraction. Combining all 4 complementary local models with **Round-2 Shared Blackboard Repair (`preset="verify"`)** doubles local performance from **`3/20 → 6/20 (30%)`** (4-model verified union **`8/20 = 40%`**).
+> **Honest Local vs. Cloud Boundary (`ARC-AGI-1`)**: Even with 30–60 s local deep thinking, individual 9B–35B local models plateau at `2–4/20`, whereas frontier cloud models (`Gemini-3-Flash 18/20`, `GLM-5.3-Flash 14/20`) lead on raw 2D spatial abstraction. Adding **2D Object/Diff Perception + Local Vision PNG Rendering (`arc_perception.py`) + 3-Round Evolutionary 4-Model Swarm (`benchmarks/bench_arc_breakthrough.py`)** boosts single-run local accuracy **`2.67×` (`3/20 → 8/20 = 40%`)** — unlocking 4 tasks (`03560426`, `0becf7df`, `2c737e39`, `32e9702f`) never solved by any local text model — with a **`12/20 (60%)`** deterministic verified union across text + vision views!
 
 ---
 
@@ -150,7 +151,7 @@ Zero-leak evaluation: models synthesize `def transform(grid)` verified strictly 
 |---|---:|---:|---|
 | **`hard_bench_30`** (30 multi-axis tasks) | `27/30 (90.0%)` | **`28/30 (93.3%)`** | Beats cloud `claude-haiku-5-5` (`27/30`) & `gpt-6-luna` (`26/30`); **4/5 categories 100%** |
 | **Factual 30 + Hallucination Traps 10 (`UDR`)** | `28/40 (70.0%)` | **`40/40 (100.0%)`** | **100% EN+JA factual accuracy**, **0% hallucination** via GPU entropy trigger |
-| **`ARC-AGI-1` Public Eval (20 tasks, text-only)** | `3/20 (15.0%)` | **`6/20 (30.0%)`** | **`2.0×` lift** via 4-Model Verified Swarm + Round-2 Shared Blackboard Repair |
+| **`ARC-AGI-1` Public Eval (20 tasks)** | `3/20 (15.0%)` | **`8/20 (40.0%)`** | **`2.67×` lift** via 2D Object Perception + Local Vision PNG + 3-Round Evolutionary 4-Model Swarm (`12/20` dual-view union) |
 | **`BigCodeBench-Hard` (20 tasks, official `unittest`)** | `2/20 (10.0%)` | **`6/20 (30.0%)`** | **`3.0×` lift** via `preset="code"` (`Qwen4(auto)` + `SmolSwarm-9B` → `Neutrino-2`, beats Cloud `GLM-5.3-Flash 4/20`) |
 | **30-Item EN+JA Factual NLL (`Zero-Copy Engram`)** | `ALL 2.3863 / JA 1.3992` | **`ALL 2.3841 / JA 1.3935`** | `52 MB` FP16 Qwen4 PLE adapter, `0 GB` extra VRAM, ~0 ms warm overhead |
 
@@ -250,7 +251,7 @@ python cli.py bench  --url http://127.0.0.1:18940
 - **1プロセス・追加 VRAM 0 GB で並列合議（`forkmind-council`）**：Prefix KV を1回だけ Prefill して **Batched DFlash-2** で複数ブランチを同時並列生成し、別系統の推論ジャッジ（`Neutrino-2` 4.84 GB 等）で検証・統合。
 - **高難度プログラミング＆空間推論ベンチ（`BigCodeBench-Hard` 20問 / `ARC-AGI-1` 20問 — v2.0 総当たり検証）**：
   - **`BigCodeBench-Hard`（実務 Python `unittest` 20 問）**：`preset="code"`（`M6`: `Qwen4(auto)` + `SmolSwarm-9B` → `Neutrino-2`、`temp=0.0`）および `Swap-B`（`Qwen4×2 Auto-Effort 2560` → `Neutrino-2`、`7.25 秒`）が **`6/20 (30%)`** を達成し、クラウド `GLM-5.3-Flash`（`4/20`, `8.31 秒`）を +50% 上回りました。超軽量 `preset="lite"`（`SmolSwarm-9B×2` → `Neutrino-2`, 合計 10.5 GB）も `3/20` を記録。
-  - **`ARC-AGI-1`（抽象空間推論 20 問）**：`preset="verify"`（4 モデル並列＋Round-2 共有掲示板修復）が **`6/20 (30%)`**（ローカル従来比 2 倍、4 モデル和集合 `8/20 = 40%`）を達成。`SmolSwarm-9B (5.68 GB, Team@4)` 単体でも `4/20`（うち 2 問は 30B 勢が未達の新規突破）を記録。一方でクラウド勢（`Gemini-3-Flash 18/20`, `GLM-5.3-Flash 14/20`）が依然圧倒的という使い分けラインも明記しています。
+  - **`ARC-AGI-1`（抽象空間推論 20 問）**：**2D オブジェクト・差分解析 ＋ ローカル Vision PNG レンダリング（`arc_perception.py`）＋ 3 ラウンド進化的 4 モデル合議** により、単一ゼロリーク実行で **`8/20 (40.0%)`**（単体 `3/20` の **2.67 倍**、未踏難問 4 問を新規突破、テキスト版との検証済み和集合は **`12/20 = 60%`**）まで到達。一方で単発の純粋空間推論ではクラウド勢（`Gemini-3-Flash 18/20`, `GLM-5.3-Flash 14/20`）が依然リードという境界も明記しています。
 - **クラウド主要 8 モデルとの `HARD_10`（難問数学 5 ＋ Python 実行 5）対決**：
   - **`ForkMind Council (N=2)`** は `Qwen4-35B` 司令塔で **`10/10（平均 2.42 秒）`**、`Neutrino-2 (4.84 GB)` 司令塔で **`10/10（平均 4.07 秒）`**。
   - `GLM-5.3-Flash`（`10/10`, `5.27 秒`）・`DeepSeek-V4.1-Flash`（`10/10`, `9.14 秒`）・`Gemini-3-Flash`（`10/10`, `10.82 秒`）・`Gemini-4-Argon`（`10/10`, `19.79 秒`）と同点 100% を達成しつつ **1.3〜8.2 倍高速**で、`MiMo-V2.6-Flash` / `Kimi-K3.2-Flash` / `Nemotron-3.5-Super-VL`（各 `9/10`）や `Hunyuan-4-Flash`（`8/10`）には精度・速度の両面で勝利。

@@ -232,3 +232,32 @@ def test_memkernel_trust_hierarchy_and_eviction():
         # High-trust user rule must survive eviction!
         topics = {c["topic"] for c in mgr.cards}
         assert "language" in topics
+
+
+def test_cow_shared_prefix_and_2pass_sdpa_exact():
+    import mlx.core as mx
+    from shared_prefix import CoWSharedPrefixCache, shared_prefix_sdpa
+
+    mx.random.seed(42)
+    B, H_q, H_kv, L, P, T, D = 8, 16, 4, 2, 256, 32, 64
+    scale = D ** -0.5
+    q = mx.random.normal((B, H_q, L, D)).astype(mx.float16)
+    k_pre = mx.random.normal((1, H_kv, P, D)).astype(mx.float16)
+    v_pre = mx.random.normal((1, H_kv, P, D)).astype(mx.float16)
+    k_tail = mx.random.normal((B, H_kv, T, D)).astype(mx.float16)
+    v_tail = mx.random.normal((B, H_kv, T, D)).astype(mx.float16)
+
+    # 1. Verify CoW memory savings: 8 agents share 1 physical prefix copy!
+    cow = CoWSharedPrefixCache(k_pre, v_pre, batch_size=B, tail_k=k_tail, tail_v=v_tail)
+    actual_b, naive_b = cow.memory_bytes()
+    assert cow.offset == P + T
+    assert actual_b < naive_b * 0.35
+
+    # 2. Verify 2-Pass Shared-Prefix SDPA matches standard concatenated SDPA bit-closely!
+    out_2pass = shared_prefix_sdpa(q, k_pre, v_pre, k_tail, v_tail, scale=scale)
+    k_full = mx.concatenate([mx.broadcast_to(k_pre, (B, H_kv, P, D)), k_tail], axis=2)
+    v_full = mx.concatenate([mx.broadcast_to(v_pre, (B, H_kv, P, D)), v_tail], axis=2)
+    out_ref = mx.fast.scaled_dot_product_attention(q, k_full, v_full, scale=scale)
+    mx.eval(out_2pass, out_ref)
+    max_diff = float(mx.max(mx.abs(out_2pass.astype(mx.float32) - out_ref.astype(mx.float32))))
+    assert max_diff < 5e-3, f"2-pass SDPA mismatch: {max_diff}"

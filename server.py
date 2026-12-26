@@ -957,8 +957,12 @@ def main() -> None:
         f"| Peer={state.peer.model_id if state.peer else 'OFF'}",
         flush=True,
     )
-    print(f"[ForkMind v1.0] Listening on http://{args.host}:{args.port}/v1", flush=True)
-    ThreadingHTTPServer((args.host, args.port), make_handler(state)).serve_forever()
+    print(f"[ForkMind v2.0] Listening on http://{args.host}:{args.port}/v1", flush=True)
+
+    class _ForkMindHTTPServer(ThreadingHTTPServer):
+        request_queue_size = 64
+
+    _ForkMindHTTPServer((args.host, args.port), make_handler(state)).serve_forever()
 
 
 if __name__ == "__main__":

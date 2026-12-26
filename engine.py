@@ -13,6 +13,7 @@ import json
 import math
 import os
 import sys
+import threading
 import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
@@ -157,6 +158,9 @@ class ForkMindEngine:
         # Cross-request LRU Prefix KV Cache: maps (engram_tag, tuple(token_ids)) -> KVSnapshot
         self.prefix_cache: OrderedDict[tuple[str, tuple[int, ...]], KVSnapshot] = OrderedDict()
         self.max_prefix_entries = 64
+        # Single-Flight barrier: prevents duplicate cold prefills of the same shared prefix
+        self._sf_lock = threading.Lock()
+        self._sf_inflight: dict[tuple[str, tuple[int, ...]], threading.Event] = {}
         self.kv_bits = int(kv_bits) if kv_bits in (4, 8) else None
         self.kv_group_size = int(kv_group_size)
         self.cache_dir = Path(cache_dir) if cache_dir else None
@@ -172,6 +176,8 @@ class ForkMindEngine:
             "total_rollbacks": 0,
             "prefix_cache_hits": 0,
             "prefix_cache_misses": 0,
+            "single_flight_waits": 0,
+            "single_flight_saved_tokens": 0,
             "disk_cache_hits": 0,
             "disk_cache_saves": 0,
             "dflash_cycles": 0,
@@ -416,16 +422,62 @@ class ForkMindEngine:
                     self._put_prefix(token_ids, snap)
                     return snap, system_boundary, len(tail), time.perf_counter() - t0
 
-        # 4. Cold miss: prefill from scratch, snapshotting `system_boundary` to RAM + Disk!
-        self.stats["prefix_cache_misses"] += 1
+        # 4. Cold miss: Single-Flight Barrier on `system_boundary` so concurrent cold requests
+        #    NEVER duplicate the same shared prefix prefill!
         if 16 <= system_boundary < n:
-            cache, mid_logits, _ = self.prefill_tokens(token_ids[:system_boundary], cache=None)
-            sys_snap = self.snapshot_kv(cache, mid_logits, system_boundary, label="sys_prefix", tail_hidden=self._last_tail_hidden, tail_token_ids=tuple(token_ids[max(0, system_boundary - 8):system_boundary]))
-            self._put_prefix(token_ids[:system_boundary], sys_snap)
-            self._save_snapshot_to_disk(token_ids[:system_boundary], sys_snap)
-            cache, last_logits, _ = self.prefill_tokens(token_ids[system_boundary:], cache=cache, prev_tail_hidden=self._last_tail_hidden, prev_token_ids=token_ids[max(0, system_boundary - 8):system_boundary])
-        else:
-            cache, last_logits, _ = self.prefill_tokens(token_ids, cache=None)
+            sys_ids = token_ids[:system_boundary]
+            sys_key = (etag, tuple(sys_ids))
+            wait_ev: Optional[threading.Event] = None
+            is_leader = False
+            with self._sf_lock:
+                if sys_key in self.prefix_cache:
+                    sys_snap = self.prefix_cache[sys_key]
+                    self.prefix_cache.move_to_end(sys_key)
+                elif sys_key in self._sf_inflight:
+                    wait_ev = self._sf_inflight[sys_key]
+                else:
+                    wait_ev = threading.Event()
+                    self._sf_inflight[sys_key] = wait_ev
+                    is_leader = True
+
+            if wait_ev is not None and not is_leader:
+                wait_ev.wait(timeout=120.0)
+                if sys_key in self.prefix_cache:
+                    self.stats["single_flight_waits"] += 1
+                    self.stats["single_flight_saved_tokens"] += system_boundary
+                    self.stats["prefix_cache_hits"] += 1
+                    self.stats["total_saved_prefill_tokens"] += system_boundary
+                    sys_snap = self.prefix_cache[sys_key]
+                    cache, _ = sys_snap.fork()
+                    self.stats["total_forks"] += 1
+                    tail = token_ids[system_boundary:]
+                    cache, last_logits, _ = self.prefill_tokens(
+                        tail, cache=cache, prev_tail_hidden=sys_snap.tail_hidden,
+                        prev_token_ids=token_ids[max(0, system_boundary - 8):system_boundary],
+                    )
+                    snap = self.snapshot_kv(cache, last_logits, n, label="sf_sys+tail", tail_hidden=self._last_tail_hidden, tail_token_ids=tuple(token_ids[-8:]))
+                    self._put_prefix(token_ids, snap)
+                    return snap, system_boundary, len(tail), time.perf_counter() - t0
+
+            if is_leader:
+                try:
+                    self.stats["prefix_cache_misses"] += 1
+                    cache, mid_logits, _ = self.prefill_tokens(sys_ids, cache=None)
+                    sys_snap = self.snapshot_kv(cache, mid_logits, system_boundary, label="sys_prefix", tail_hidden=self._last_tail_hidden, tail_token_ids=tuple(token_ids[max(0, system_boundary - 8):system_boundary]))
+                    self._put_prefix(sys_ids, sys_snap)
+                    self._save_snapshot_to_disk(sys_ids, sys_snap)
+                finally:
+                    with self._sf_lock:
+                        ev = self._sf_inflight.pop(sys_key, None)
+                        if ev is not None:
+                            ev.set()
+                cache, last_logits, _ = self.prefill_tokens(token_ids[system_boundary:], cache=cache, prev_tail_hidden=self._last_tail_hidden, prev_token_ids=token_ids[max(0, system_boundary - 8):system_boundary])
+                snap = self.snapshot_kv(cache, last_logits, n, label="cached_req", tail_hidden=self._last_tail_hidden, tail_token_ids=tuple(token_ids[-8:]))
+                self._put_prefix(token_ids, snap)
+                return snap, 0, n, time.perf_counter() - t0
+
+        self.stats["prefix_cache_misses"] += 1
+        cache, last_logits, _ = self.prefill_tokens(token_ids, cache=None)
         snap = self.snapshot_kv(cache, last_logits, n, label="cached_req", tail_hidden=self._last_tail_hidden, tail_token_ids=tuple(token_ids[-8:]))
         self._put_prefix(token_ids, snap)
         return snap, 0, n, time.perf_counter() - t0

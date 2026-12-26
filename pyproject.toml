@@ -37,6 +37,7 @@ py-modules = [
     "profiles",
     "rescue",
     "server",
+    "shared_prefix",
     "structured",
     "udr",
     "vision",

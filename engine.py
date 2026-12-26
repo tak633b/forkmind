@@ -22,6 +22,7 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx.utils import tree_unflatten
 import mlx_lm
+from mlx_lm.models.cache import make_prompt_cache
 import numpy as np
 
 GLIMMER_DIR = "/Users/tak633b/projects/glimmer15-upgrade/models/glimmer15-qat-mlx-4bit"
@@ -41,6 +42,8 @@ try:
 except Exception:
     DEFAULT_ENGRAM_ADAPTER = Path("/Users/tak633b/projects/forkmind/adapters/qwen4_ple_glimmer15.safetensors")
     ForkMindEngram = None
+
+from profiles import detect_model_profile
 
 
 def _clone_state(s: Any) -> Any:
@@ -117,24 +120,34 @@ class ForkMindEngine:
             self.model.update_modules(tree_unflatten(fused))
             mx.eval(self.model.parameters())
         self.fused_lora_layers = len(fused)
-        self.eos_ids = {getattr(self.model.args, "eos_token_id", 200001)}
-        if hasattr(self.tok, "eos_token_ids"):
-            self.eos_ids |= set(self.tok.eos_token_ids)
+        self.profile = detect_model_profile(self.model, self.tok, model_dir)
+        self.eos_ids = set(self.profile.eos_token_ids)
 
-        # Optional Zero-Copy Qwen4 PLE Engram Graft (Layer-0 hook, attaches BEFORE DFlash-2 Layer 1..49 hooks!)
+        # Optional Zero-Copy Qwen4 PLE Engram Graft (auto-skipped if hidden_size mismatches target model)
         self.engram = None
         if engram_adapter_path and os.path.isfile(engram_adapter_path) and ForkMindEngram is not None:
             tok_json = os.path.join(model_dir, "tokenizer.json")
-            self.engram = ForkMindEngram(adapter_path=engram_adapter_path, recipient_tok_path=tok_json)
-            self.engram.attach(self.model)
+            if os.path.isfile(tok_json):
+                try:
+                    eng_cand = ForkMindEngram(adapter_path=engram_adapter_path, recipient_tok_path=tok_json)
+                    if self.profile.hidden_size == 0 or eng_cand.hidden_size == self.profile.hidden_size:
+                        eng_cand.attach(self.model)
+                        self.engram = eng_cand
+                except Exception:
+                    self.engram = None
 
-        # Optional DFlash-2 Speculative Draft Model (100% lossless 2-3x decode speedup!)
+        # Optional DFlash-2 Speculative Draft Model (auto-skipped if hidden_size mismatches target model)
         self.draft = None
         self.draft_hidden_tail = 128
         if draft_model_dir and os.path.isdir(draft_model_dir) and dflash_mlx is not None:
-            self.draft = self._load_dflash2(Path(draft_model_dir))
-            dflash_mlx._patch_model(self.model, self.draft.config.target_layer_ids)
-            self.draft.bind(self.model)
+            try:
+                draft_cand = self._load_dflash2(Path(draft_model_dir))
+                if self.profile.hidden_size == 0 or draft_cand.config.hidden_size == self.profile.hidden_size:
+                    dflash_mlx._patch_model(self.model, draft_cand.config.target_layer_ids)
+                    draft_cand.bind(self.model)
+                    self.draft = draft_cand
+            except Exception:
+                self.draft = None
 
         self.cartridges: dict[str, KVSnapshot] = {}
         # Cross-request LRU Prefix KV Cache: maps tuple(token_ids) -> KVSnapshot
@@ -528,7 +541,7 @@ class ForkMindEngine:
         """
         t0 = time.perf_counter()
         if cache is None:
-            cache = self.model.make_cache()
+            cache = make_prompt_cache(self.model)
         last_logits = None
         tail_h = prev_tail_hidden
         prefix_hist = list(prev_token_ids[-8:]) if prev_token_ids else []
@@ -718,8 +731,8 @@ class ForkMindEngine:
             full = self.tok.apply_chat_template(msgs, enable_thinking=enable_thinking, **kwargs)
         except TypeError:
             full = self.tok.apply_chat_template(msgs, **kwargs)
-        # Glimmer 1.5 channel forcing: when thinking is OFF, jump directly to `to=user<|message|>`
-        if full.endswith("<|start|>assistant"):
+        # Model-specific channel forcing (Glimmer 1.5 only)
+        if self.profile.uses_glimmer_channels and full.endswith("<|start|>assistant"):
             if not enable_thinking:
                 full += " to=user<|message|>"
             else:

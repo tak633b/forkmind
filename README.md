@@ -1,30 +1,29 @@
 # ForkMind
 
-**Monolithic Apple Silicon MLX Inference Engine + Agent Harness (v0.8)** — unifying cross-request KV-cache control, DFlash-2 block-parallel speculative decoding, zero-copy Engram grafting, GPU token-entropy monitoring, priority scheduling, and uncertainty-triggered knowledge rescue in a single Python/MLX process.
+**Monolithic Apple Silicon MLX Inference Engine + Agent Harness (v1.0)** — unifying multi-model serving, true GPU continuous batching, DFlash-2 block-parallel speculative decoding, cross-request prefix KV caching, zero-copy Engram grafting, GPU token-entropy monitoring, priority scheduling, and streaming lookahead knowledge rescue in a single Python/MLX process.
 
-Instead of treating an LLM as an opaque HTTP black box, **ForkMind** directly couples inference internals (`KVCache` / `RotatingKVCache` snapshots, Layer-0 Engram hooks, and per-token GPU Shannon entropy) with speculative decoding and self-healing agent loops — enabling local 30B models (`Muse-Glimmer-1.5-30B QAT 4-bit + LoRA v4`) to deliver both **low-latency high-throughput serving (`85 ms` TTFT, up to `160 tok/s`)** and **cloud-competitive reasoning/factual reliability**.
+Instead of treating an LLM as an opaque HTTP black box, **ForkMind** directly couples inference internals (`BatchKVCache` / `BatchRotatingKVCache`, Layer-0 Engram hooks, and per-token GPU Shannon entropy) with speculative decoding and self-healing agent loops — delivering **up to `166.6 tok/s` single-user decoding**, **`79.6 tok/s` 4-way concurrent SSE batching**, **`85 ms` TTFT**, and **cloud-competitive reasoning/factual reliability** on any `mlx_lm`-compatible model.
 
 ---
 
 ## Key Capabilities
 
-1. **Cross-Request Forkable Prefix KV Cache (`0.14 ms` fork, `85 ms` TTFT)**
+1. **Multi-Model Auto-Detection (`profiles.py`)**
+   - Works out-of-the-box on any `mlx_lm`-compatible model (`Glimmer`, `Qwen3`, `Llama`, `Gemma`, `DeepSeek`, etc.) via `--model-dir` and `--served-model-name`.
+   - Automatically adapts chat-template formatting, thinking-channel tags, EOS token IDs, `make_prompt_cache`, and compatibility checks for optional DFlash-2 drafts & Engram adapters.
+2. **True GPU Continuous Batching + Hybrid DFlash-2 Fast Path (`batcher.py`)**
+   - **Single-user (`B = 1`)**: runs 100% lossless **DFlash-2 Speculative Decoding** with in-memory LoRA fusion + 4-bit draft quantization + MoE-aware Adaptive Block Size (`6 ↔ 16`) -> **`54–166.6 tok/s`**.
+   - **Concurrent (`B = 2..max_batch_size`)**: automatically promotes active requests into **true GPU parallel batching** via `BatchKVCache` / `BatchRotatingKVCache` with mid-flight `.extend()` admission and immediate `.filter()` eviction on EOS -> **4 simultaneous SSE streams at `79.6 aggregate tok/s` (`0` head-of-line blocking)**.
+   - **Priority Admission Queue**: `priority` JSON field or `X-ForkMind-Priority: high` header ensures interactive requests jump ahead of queued background tasks.
+3. **Cross-Request Forkable Prefix KV Cache (`0.14 ms` fork, `85 ms` TTFT)**
    - Automatically caches shared system prompts and multi-turn prefixes across independent HTTP requests (`OrderedDict` LRU) and forks isolated GPU branches with **0 ms re-prefill** (`2,785`-token shared system prompt: `3.69 s` cold → `0.98 s` warm, `84.8 ms` TTFT on streaming).
    - Eliminated **63.8%–78.7%** of total prefill tokens across multi-branch benchmarks.
-2. **DFlash-2 Block-Parallel Speculative Decoding + In-Memory LoRA Fusion (`54–160 tok/s`, 100% Lossless)**
-   - Fuses LoRA adapters into quantized base weights in memory at load time (`2.3 s` startup) and quantizes draft linear layers to 4-bit in memory (`propose: 18.9 ms → 6.2 ms`).
-   - **MoE-aware Adaptive Block Size (`6 ↔ 16`)** avoids wasted MoE expert loads on free-form prose while scaling up to 16-token parallel verification on structured JSON (`~54 tok/s`) and code (`~148–160 tok/s`).
-   - Runs seamlessly on top of the Cross-Request Prefix KV Cache with true token-by-token SSE streaming.
-3. **Zero-Copy Static Knowledge Engram (`52 MB` FP16 Adapter, ~0 ms Warm Overhead)**
+4. **Zero-Copy Static Knowledge Engram (`52 MB` FP16 Adapter, ~0 ms Warm Overhead)**
    - Grafts `Qwen4-35B-A3B` Layer-1 PLE (`20.5B` 4-bit table via zero-copy `mmap`, `0 GB` extra VRAM) onto Layer 0 via a `147,295`-anchor aligned projection (`98.83%` readout Top-1) and M4-Sparse sentinel gate (`15.8×` true-vs-shuffled selectivity).
    - **Entropy-gated injection**: enriches prompt representations at prefill and boosts dynamically during decode only when GPU Shannon entropy rises (`"engram": "entropy" | "always" | "off"`).
-4. **Entropy & Repetition-Loop Knowledge Rescue (`UDR` + Optional Peer Oracle)**
-   - Monitors exact vectorized GPU Shannon entropy $H(p_t) = \log\sum e^{z_i} - \sum p_i z_i$ and degenerate n-gram repetition loops at every decode step — confident generations pay **0 ms** rescue cost.
-   - When uncertainty spikes or a repetition loop occurs, automatically escalates:
-     - **Tier 1**: Local hybrid BM25 + Japanese bigram index (`UDR`) grounded regeneration with `UNKNOWN` abstention fallthrough.
-     - **Tier 2**: Optional OpenAI-compatible Peer Oracle endpoint (`--peer-url`) for seamless factual rescue.
-5. **Priority Request Queue (`PriorityLock`)**
-   - Supports per-request priority via JSON `"priority": "urgent"|"high"|"normal"|"low"|int` or HTTP header `X-ForkMind-Priority: high`, allowing latency-critical interactive requests to jump ahead of queued background tasks.
+5. **Streaming Lookahead & Post-Decode Knowledge Rescue (`UDR` + Optional Peer Oracle)**
+   - Computes exact vectorized GPU Shannon entropy $H(p_t) = \log\sum e^{z_i} - \sum p_i z_i$ and detects degenerate n-gram repetition loops at every step — confident generations pay **0 ms** rescue cost.
+   - On `stream: true` general queries, buffers the first 10 tokens to catch high-entropy spikes before emitting unverified text, escalating cleanly through **Tier 1 (Local UDR)** → **Tier 2 (Optional OpenAI-compatible Peer Oracle `--peer-url`)**.
 6. **Pre-Baked KV Cartridges & KV-Rollback Self-Healing Harness (`Verify-in-the-Loop`)**
    - Compact task cartridges (`coding`, `math`, `ja_schema`, `udr_qa`) mount in `<1 ms`.
    - Failed unit tests, ARC-AGI grid checks, or schema checks roll back the KV cache to `S0` and re-decode with a 1-line negative constraint.
@@ -45,14 +44,16 @@ All accuracy evaluations are strictly zero-leak (no hidden benchmark tests are e
 | **`BigCodeBench-Hard` (20 tasks, cross-model)** | `2/20 (10.0%)` | **`3/20 (15.0%)`** | **`+50%` relative lift** via Cross-Model Adversarial Review (`Glimmer 1.5` × `Qwen4-35B`) |
 | **30-Item EN+JA Factual NLL (`Zero-Copy Engram`)** | `ALL 2.3863` / `JA 1.3992` | **`ALL 2.3841` / `JA 1.3935`** | `52 MB` FP16 adapter + `0 GB` extra VRAM (`1.68 s` vs `1.69 s` warm runtime) |
 
-### Serving Throughput & Latency (`ForkMind v0.8`, Live HTTP/SSE)
+### Serving Throughput & Latency (`ForkMind v1.0`, Live HTTP/SSE)
 
 | Workload | Metric | Result |
 |---|---|---|
 | Shared 2,785-token System Prompt (Warm Repeat) | Total Latency / Decode Speed | **`0.98 s`** / **`56.5 tok/s`** (`100%` KV cached) |
 | Shared 2,785-token System Prompt (New User Turn, SSE) | TTFT / Decode Speed | **`84.8 ms`** TTFT / **`48.7 tok/s`** (`98.6%` KV cached) |
-| Code Generation (`stream: true`, 160 tokens) | Decode Speed | **`148–160 tok/s`** (Adaptive DFlash-2, 100% lossless) |
-| Degenerate Loop / High-Entropy Rescue | Recovery Latency | **`+0.19 s`** (`1.08 s → 1.27 s`, `0 ms` overhead on confident queries) |
+| Code Generation (`stream: true`, 160 tokens, Solo) | Decode Speed | **`166.6 tok/s`** (Adaptive DFlash-2, 100% lossless) |
+| **4-Way Concurrent SSE Streams** (`Glimmer 1.5-30B`) | Wall Time / Aggregate Throughput | **`4.68 s`** for `372` toks (**`79.6 tok/s` aggregate**, `peak_batch=4`) |
+| **3-Way Concurrent Batch** (`Qwen3-0.6B-bf16` plug-and-play) | Wall Time / Batching | **`0.19 s`** (`peak_batch=3`, zero config changes) |
+| Streaming Lookahead & Loop Rescue | Recovery Latency | **`+0.19 s`** on loop (`1.08 s → 1.27 s`), **`0 ms`** on confident queries |
 
 ---
 
@@ -93,24 +94,26 @@ python cli.py ask "日本の最高裁判所が所在する町名は？" --mode u
 
 ## Architecture Overview
 
+- `profiles.py`: Multi-model auto-detection (`ModelProfile`), chat-template & system-boundary rendering, reasoning/answer splitting.
+- `batcher.py`: `ContinuousBatchScheduler` — single-GPU-thread hybrid scheduler switching seamlessly between solo DFlash-2 speculative decoding and `BatchKVCache` / `BatchRotatingKVCache` continuous batching with priority admission.
 - `engine.py`: `ForkMindEngine`, `KVSnapshot` (isolated MLX GPU array snapshots & cross-request LRU prefix cache), in-memory LoRA fusion, 4-bit adaptive DFlash-2 speculative streaming with vectorized per-token GPU Shannon entropy.
 - `engram.py`: `ForkMindEngram` & `Qwen4PLEMmapBridge` — zero-copy `mmap` 4-bit N-gram lookup, causal UTF-8 suffix bridge, `52 MB` aligned Layer-0 projection, and entropy-gated injection.
 - `rescue.py`: `KnowledgeRescue` & `PeerOracleClient` — GPU entropy spike & n-gram repetition-loop detector with Tier-1 UDR and Tier-2 OpenAI-compatible peer escalation.
 - `harness.py`: `ForkMindHarness` — KV Cartridges, KV-Rollback self-healing decoder, entropy-triggered multi-branch verification + Python execution arbiter.
 - `udr.py`: `HybridKnowledgeIndex` (BM25 + Japanese character-bigram) & `ForkMindUDR`.
-- `server.py` / `cli.py`: Zero-dependency OpenAI-compatible HTTP/SSE server (`PriorityLock`, exact `usage.prompt_tokens_details.cached_tokens`, `/health`, `/v1/stats`) & CLI.
+- `server.py` / `cli.py`: Zero-dependency OpenAI-compatible HTTP/SSE server (`--model-dir`, `--served-model-name`, `--max-batch-size`, streaming lookahead rescue, `/health`, `/v1/stats`) & CLI.
 
 ---
 
 ## 日本語サマリ
 
-**ForkMind** は、Apple Silicon（MLX）上で **推論エンジンの内部状態（KVキャッシュ・GPUトークンエントロピー・Layer 0 Engram・DFlash-2 投機デコード）とエージェントハーネスを1プロセスに統合** した汎用モノリシック推論エンジンです。
+**ForkMind v1.0** は、Apple Silicon（MLX）上で **マルチモデル自動判別・真の GPU Continuous Batching・DFlash-2 投機デコード・Prefix KV キャッシュ・Layer 0 ゼロコピー Engram・ストリーミング先読みレスキュー** を1プロセスに統合した汎用モノリシック推論エンジンです。
 
+- **マルチモデル対応**：`--model-dir` を差し替えるだけで `Glimmer` / `Qwen3` / `Llama` / `Gemma` 等の MLX モデルを自動判別して起動（`Qwen3-0.6B-bf16` での3並列バッチ動作も設定変更なしで実証済）。
+- **ハイブリッド GPU Continuous Batching ＋ DFlash-2**：単一リクエスト時は 100% ロスレス DFlash-2 で最大 **`166.6 tok/s`**、複数同時リクエスト時は `BatchKVCache` / `BatchRotatingKVCache` による真の並列バッチ推論へ自動切替（4同時 SSE ストリームで **`79.6 tok/s` 合計・待ち行列ブロッキングなし**）。
 - **クロスリクエスト Prefix KV キャッシュ＋真の SSE ストリーミング**：共通システムプロンプトを自動再利用し、Prefill を `0 ms` 化（TTFT **`84.8 ms`**、マルチブランチ全体で Prefill の `64〜79%` を削減）。
-- **インメモリ LoRA 融合＋4bit Adaptive DFlash-2**：100%ロスレスのまま構造化 JSON で **`54〜57 tok/s`**、コーディングで **`148〜160 tok/s`** を実現。
 - **ゼロコピー外付け Engram（52 MB）**：Qwen4 20.5B PLE を追加 VRAM ほぼゼロで Layer 0 に動的注入し、ウォーム時オーバーヘッド実質 `0 ms` で事実 NLL を改善。
-- **エントロピー＆ループ検知レスキュー（UDR＋汎用 Peer Oracle）**：確信ある応答は `0 ms` コストで高速出力し、迷い（高エントロピー）や繰り返しループを検知した瞬間だけローカル知識検索または外部 Peer モデルへ自動エスカレーション。
-- **優先度キュー（`PriorityLock`）**：`priority` / `X-ForkMind-Priority` で対話リクエストをバックグラウンド処理より優先実行。
+- **ストリーミング先読み＆ループ検知レスキュー（UDR＋汎用 Peer Oracle）**：`stream: true` でも冒頭 10 トークンだけ GPU エントロピーを監視し、迷いやループを検知した瞬間だけローカル検索または外部 Peer モデルへ自動エスカレーション（確信時は `0 ms` コスト）。
 - **実証スコア**：`hard_bench_30` **`28/30 (93.3%)`**、事実30問＋罠10問（UDR）**`40/40 (100%)`**、`ARC-AGI-1` 単独比 **`+66.7%`**、`BigCodeBench-Hard` 単独比 **`+50%`**。
 
 ## License

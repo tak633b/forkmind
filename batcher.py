@@ -157,6 +157,8 @@ class ContinuousBatchScheduler:
             "peak_batch_size": 0,
             "batched_decode_steps": 0,
             "batched_tokens_generated": 0,
+            "batched_dflash_steps": 0,
+            "batched_dflash_tokens": 0,
             "dflash_single_steps": 0,
             "priority_jumps": 0,
             "total_jobs_completed": 0,
@@ -397,6 +399,129 @@ class ContinuousBatchScheduler:
         slot.job.out_q.put(BatchEvent(kind="token", tok_id=t, delta=delta, entropy=h))
         return len(slot.gen_ids) >= slot.job.max_tokens
 
+    def _step_batched_dflash(
+        self,
+        active: list[_ActiveSlot],
+        batch_cache: list[Any],
+    ) -> tuple[list[_ActiveSlot], Optional[list[Any]]]:
+        """True GPU Batched DFlash-2 Speculative Decoding (`B` concurrent slots x `bs=8` parallel verify!).
+        Uses exact per-slot ragged rollback (`extract -> trim -> merge`) and seamlessly drops back to
+        solo DFlash-2 (`single_cache`) when only 1 slot remains!
+        """
+        eng = self.engine
+        draft = eng.draft
+        from engine import dflash_mlx
+
+        B = len(active)
+        min_rem = min(s.job.max_tokens - len(s.gen_ids) for s in active)
+        bs = min(8, draft.config.block_size, min_rem + 1)
+        mask_id = draft.config.mask_token_id
+
+        # 1. Per-slot fast 4-bit draft proposals (~5ms/slot)
+        dts, dis, dps = [], [], []
+        for s in active:
+            if s.draft_cache is None:
+                s.draft_cache = draft.make_cache()
+            blk = mx.array([[s.last_tok] + [mask_id] * (bs - 1)], dtype=mx.int32)
+            dt, di, dp = draft.propose(blk, s.tail_hidden, s.draft_cache, s.job.temperature, logits_start=1)
+            dts.append(dt)
+            dis.append(di)
+            dps.append(dp)
+        mx.eval(*dts)
+
+        # 2. ONE batched 30B GPU verify pass for all [B, bs] tokens simultaneously!
+        vi = mx.concatenate(
+            [mx.array([[s.last_tok] for s in active], dtype=mx.int32), mx.concatenate(dts, axis=0)],
+            axis=1,
+        )
+        v_logits = eng.model(vi, cache=batch_cache)  # [B, bs, V]
+        v_hidden = mx.concatenate(eng.model._hidden_states, axis=-1).astype(mx.bfloat16)
+
+        # Vectorized GPU Shannon entropy [B, bs]
+        vl_f32 = v_logits.astype(mx.float32)
+        vl_lse = mx.logsumexp(vl_f32, axis=-1, keepdims=True)
+        h_mat = mx.maximum(vl_lse[..., 0] - mx.sum(mx.exp(vl_f32 - vl_lse) * vl_f32, axis=-1), 0.0)
+
+        all_greedy = all(s.job.temperature <= 1e-5 for s in active)
+        if all_greedy:
+            t_mat = mx.argmax(vl_f32, axis=-1)
+            mx.eval(t_mat, v_hidden, h_mat)
+            t_rows = t_mat.tolist()
+            h_rows = h_mat.tolist()
+        else:
+            mx.eval(vl_f32, v_hidden, h_mat)
+            t_rows = None
+            h_rows = h_mat.tolist()
+
+        # 3. Per-slot acceptance + live SSE streaming + ragged KV rollback
+        keep_slots: list[_ActiveSlot] = []
+        keep_caches: list[list[Any]] = []
+        step_toks = 0
+
+        for i, s in enumerate(active):
+            dl = dts[i][0].tolist()
+            if s.job.temperature <= 1e-5:
+                tl = t_rows[i] if t_rows is not None else mx.argmax(vl_f32[i], axis=-1).tolist()
+                acc = next((k for k in range(len(dl)) if dl[k] != tl[k]), len(dl))
+                bonus = int(tl[acc])
+            else:
+                tp = dflash_mlx._sampling_probs(v_logits[i : i + 1], s.job.temperature, s.job.top_p, 0)
+                mx.eval(tp)
+                acc, bonus = dflash_mlx._rejection_sample(dts[i], tp, dps[i], dis[i])
+
+            rem = s.job.max_tokens - len(s.gen_ids)
+            new_tokens = (dl[:acc] + [bonus])[:rem]
+            step_toks += len(new_tokens)
+            s.last_H = float(h_rows[i][min(acc, len(h_rows[i]) - 1)])
+
+            done = s.job.cancel_ev.is_set()
+            if not done:
+                for idx_t, t in enumerate(new_tokens):
+                    if t in eng.eos_ids:
+                        done = True
+                        break
+                    s.gen_ids.append(t)
+                    s.last_tok = t
+                    cur_text = eng.tok.decode(s.gen_ids, skip_special_tokens=True)
+                    if cur_text.endswith("\ufffd"):
+                        delta = ""
+                    else:
+                        delta = cur_text[len(s.prev_text) :]
+                        s.prev_text = cur_text
+                    h_t = float(h_rows[i][idx_t]) if idx_t < len(h_rows[i]) else 0.0
+                    s.job.out_q.put(BatchEvent(kind="token", tok_id=t, delta=delta, entropy=h_t))
+                    if len(s.gen_ids) >= s.job.max_tokens:
+                        done = True
+                        break
+
+            if done:
+                dt_s = max(time.perf_counter() - s.decode_start, 1e-6)
+                s.job.out_q.put(BatchEvent(kind="done", meta={"decode_sec": dt_s, "batched": True, "batched_dflash": True}))
+                self.stats["total_jobs_completed"] += 1
+            else:
+                sc = [layer_bc.extract(i) for layer_bc in batch_cache]
+                trim_t = (bs - 1) - acc
+                if trim_t > 0:
+                    dflash_mlx._trim_recent_cache(sc, trim_t)
+                s.tail_hidden = v_hidden[i : i + 1, : acc + 1, :]
+                keep_slots.append(s)
+                keep_caches.append(sc)
+
+        eng.stats["dflash_cycles"] += B
+        eng.stats["dflash_accepted_tokens"] += step_toks
+        self.stats["batched_decode_steps"] += 1
+        self.stats["batched_tokens_generated"] += step_toks
+        self.stats["batched_dflash_steps"] += 1
+        self.stats["batched_dflash_tokens"] += step_toks
+
+        if not keep_slots:
+            return [], None
+        if len(keep_slots) == 1:
+            # Seamless demotion back to solo DFlash-2 (166 tok/s)!
+            keep_slots[0].single_cache = keep_caches[0]
+            return keep_slots, None
+        return keep_slots, _merge_single_caches(keep_caches)
+
     def _worker_loop(self) -> None:
         eng = self.engine
         active: list[_ActiveSlot] = []
@@ -454,10 +579,8 @@ class ContinuousBatchScheduler:
                         batch_cache = _merge_single_caches(all_caches)
                         for s in active:
                             s.single_cache = None
-                            s.draft_cache = None
                         for s in new_slots:
                             s.single_cache = None
-                            s.draft_cache = None
                         active.extend(new_slots)
 
             self._active_count = len(active)
@@ -488,7 +611,24 @@ class ContinuousBatchScheduler:
                     self._active_count = 0
                 continue
 
-            # 4. True GPU Batched Parallel Decode Step (B active slots simultaneously!)
+            # 4. True GPU Batched Parallel Decode Step (Batched DFlash-2 when available, else Batched AR!)
+            use_batched_df = (
+                eng.draft is not None
+                and len(active) >= 2
+                and all(s.tail_hidden is not None and (s.job.max_tokens - len(s.gen_ids)) >= 2 for s in active)
+            )
+            if use_batched_df:
+                try:
+                    active, batch_cache = self._step_batched_dflash(active, batch_cache)
+                    self._active_count = len(active)
+                except Exception as e:
+                    for s in active:
+                        s.job.out_q.put(BatchEvent(kind="error", error=str(e)))
+                    active.clear()
+                    batch_cache = None
+                    self._active_count = 0
+                continue
+
             try:
                 cur_toks = mx.array([[s.last_tok] for s in active], dtype=mx.int32)  # [B, 1]
                 logits = eng.model(cur_toks, cache=batch_cache)[:, -1, :].astype(mx.float32)  # [B, V]

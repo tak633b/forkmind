@@ -13,3 +13,5 @@ adapters/
 *.log
 *_results.json
 *_bench.json
+
+kv_cache_disk/

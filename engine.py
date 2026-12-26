@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import math
 import os
@@ -22,7 +23,7 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx.utils import tree_unflatten
 import mlx_lm
-from mlx_lm.models.cache import make_prompt_cache
+from mlx_lm.models.cache import KVCache, QuantizedKVCache, RotatingKVCache, make_prompt_cache
 import numpy as np
 
 GLIMMER_DIR = "/Users/tak633b/projects/glimmer15-upgrade/models/glimmer15-qat-mlx-4bit"
@@ -106,6 +107,9 @@ class ForkMindEngine:
         adapter_path: Optional[str] = GLIMMER_LORA,
         draft_model_dir: Optional[str] = None,
         engram_adapter_path: Optional[str] = None,
+        cache_dir: Optional[str] = None,
+        kv_bits: Optional[int] = None,
+        kv_group_size: int = 64,
         cache_limit_gb: float = 4.0,
     ):
         mx.set_cache_limit(int(cache_limit_gb * 1024**3))
@@ -152,7 +156,15 @@ class ForkMindEngine:
         self.cartridges: dict[str, KVSnapshot] = {}
         # Cross-request LRU Prefix KV Cache: maps tuple(token_ids) -> KVSnapshot
         self.prefix_cache: OrderedDict[tuple[int, ...], KVSnapshot] = OrderedDict()
-        self.max_prefix_entries = 12
+        self.max_prefix_entries = 16
+        self.kv_bits = int(kv_bits) if kv_bits in (4, 8) else None
+        self.kv_group_size = int(kv_group_size)
+        self.cache_dir = Path(cache_dir) if cache_dir else None
+        if self.cache_dir is not None:
+            self.cache_dir.mkdir(parents=True, exist_ok=True)
+        self._model_fingerprint = hashlib.sha256(
+            f"{model_dir}|{adapter_path or ''}|{self.profile.hidden_size}|{self.kv_bits or 'fp'}".encode("utf-8")
+        ).hexdigest()[:16]
         self.stats = {
             "total_prefill_tokens": 0,
             "total_saved_prefill_tokens": 0,
@@ -160,10 +172,95 @@ class ForkMindEngine:
             "total_rollbacks": 0,
             "prefix_cache_hits": 0,
             "prefix_cache_misses": 0,
+            "disk_cache_hits": 0,
+            "disk_cache_saves": 0,
             "dflash_cycles": 0,
             "dflash_accepted_tokens": 0,
         }
         self.load_sec = time.perf_counter() - t0
+
+    def _prefix_disk_paths(self, token_ids: list[int]) -> tuple[Path, Path]:
+        h = hashlib.sha256(
+            f"{self._model_fingerprint}:".encode("utf-8") + np.asarray(token_ids, dtype=np.int32).tobytes()
+        ).hexdigest()[:20]
+        return self.cache_dir / f"kv_{h}.safetensors", self.cache_dir / f"kv_{h}.json"
+
+    def _save_snapshot_to_disk(self, token_ids: list[int], snap: KVSnapshot) -> None:
+        if self.cache_dir is None or len(token_ids) < 128:
+            return
+        sf_path, meta_path = self._prefix_disk_paths(token_ids)
+        if sf_path.exists():
+            return
+        try:
+            tensors: dict[str, mx.array] = {"last_logits": snap.last_logits}
+            if snap.tail_hidden is not None:
+                tensors["tail_hidden"] = snap.tail_hidden
+            layer_info = []
+            for li, (cls, st, meta) in enumerate(zip(snap.classes, snap.states, snap.meta_states)):
+                cname = cls.__name__
+                if isinstance(st, (list, tuple)):
+                    items = []
+                    for si, item in enumerate(st):
+                        if isinstance(item, mx.array):
+                            k = f"l{li}_s{si}"
+                            tensors[k] = item
+                            items.append({"t": "arr", "k": k})
+                        else:
+                            items.append({"t": "val", "v": item})
+                    layer_info.append({"cls": cname, "items": items, "meta": meta})
+                else:
+                    return  # Skip non-standard cache shapes
+            mx.save_safetensors(str(sf_path), tensors)
+            meta_path.write_text(json.dumps({
+                "fingerprint": self._model_fingerprint,
+                "token_count": snap.token_count,
+                "tail_token_ids": list(snap.tail_token_ids),
+                "layers": layer_info,
+            }), encoding="utf-8")
+            self.stats["disk_cache_saves"] += 1
+        except Exception:
+            pass
+
+    def _load_snapshot_from_disk(self, token_ids: list[int]) -> Optional[KVSnapshot]:
+        if self.cache_dir is None or len(token_ids) < 128:
+            return None
+        sf_path, meta_path = self._prefix_disk_paths(token_ids)
+        if not (sf_path.exists() and meta_path.exists()):
+            return None
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            if meta.get("fingerprint") != self._model_fingerprint:
+                return None
+            tensors = mx.load(str(sf_path))
+            cls_map = {"KVCache": KVCache, "RotatingKVCache": RotatingKVCache, "QuantizedKVCache": QuantizedKVCache}
+            classes, states, metas = [], [], []
+            for info in meta["layers"]:
+                cls = cls_map.get(info["cls"])
+                if cls is None:
+                    return None
+                st = tuple(
+                    tensors[it["k"]] if it["t"] == "arr" else it["v"]
+                    for it in info["items"]
+                )
+                classes.append(cls)
+                states.append(st)
+                m_val = info.get("meta")
+                metas.append(tuple(m_val) if isinstance(m_val, list) else m_val)
+            snap = KVSnapshot(
+                classes=classes,
+                states=states,
+                meta_states=metas,
+                token_count=int(meta["token_count"]),
+                last_logits=tensors["last_logits"],
+                label="disk_prefix",
+                tail_hidden=tensors.get("tail_hidden"),
+                tail_token_ids=tuple(meta.get("tail_token_ids", [])),
+            )
+            mx.eval(states, snap.last_logits)
+            self.stats["disk_cache_hits"] += 1
+            return snap
+        except Exception:
+            return None
 
     @staticmethod
     def _load_dflash2(draft_dir: Path):
@@ -283,12 +380,38 @@ class ForkMindEngine:
             self._put_prefix(token_ids, snap)
             return snap, best_len, len(tail), time.perf_counter() - t0
 
-        # 3. Cold miss: prefill from scratch, snapshotting `system_boundary` for future cross-request reuse!
+        # 3. Check persistent disk prefix cache for exact full prompt or system_boundary before cold prefill!
+        if self.cache_dir is not None:
+            disk_full = self._load_snapshot_from_disk(token_ids)
+            if disk_full is not None:
+                self._put_prefix(token_ids, disk_full)
+                self.stats["prefix_cache_hits"] += 1
+                self.stats["total_saved_prefill_tokens"] += n
+                return disk_full, n, 0, time.perf_counter() - t0
+            if 128 <= system_boundary < n:
+                disk_sys = self._load_snapshot_from_disk(token_ids[:system_boundary])
+                if disk_sys is not None:
+                    self._put_prefix(token_ids[:system_boundary], disk_sys)
+                    cache, _ = disk_sys.fork()
+                    self.stats["total_forks"] += 1
+                    self.stats["prefix_cache_hits"] += 1
+                    self.stats["total_saved_prefill_tokens"] += system_boundary
+                    tail = token_ids[system_boundary:]
+                    cache, last_logits, _ = self.prefill_tokens(
+                        tail, cache=cache, prev_tail_hidden=disk_sys.tail_hidden,
+                        prev_token_ids=token_ids[max(0, system_boundary - 8):system_boundary],
+                    )
+                    snap = self.snapshot_kv(cache, last_logits, n, label="disk_sys+tail", tail_hidden=self._last_tail_hidden, tail_token_ids=tuple(token_ids[-8:]))
+                    self._put_prefix(token_ids, snap)
+                    return snap, system_boundary, len(tail), time.perf_counter() - t0
+
+        # 4. Cold miss: prefill from scratch, snapshotting `system_boundary` to RAM + Disk!
         self.stats["prefix_cache_misses"] += 1
         if 16 <= system_boundary < n:
             cache, mid_logits, _ = self.prefill_tokens(token_ids[:system_boundary], cache=None)
             sys_snap = self.snapshot_kv(cache, mid_logits, system_boundary, label="sys_prefix", tail_hidden=self._last_tail_hidden, tail_token_ids=tuple(token_ids[max(0, system_boundary - 8):system_boundary]))
             self._put_prefix(token_ids[:system_boundary], sys_snap)
+            self._save_snapshot_to_disk(token_ids[:system_boundary], sys_snap)
             cache, last_logits, _ = self.prefill_tokens(token_ids[system_boundary:], cache=cache, prev_tail_hidden=self._last_tail_hidden, prev_token_ids=token_ids[max(0, system_boundary - 8):system_boundary])
         else:
             cache, last_logits, _ = self.prefill_tokens(token_ids, cache=None)
@@ -542,6 +665,13 @@ class ForkMindEngine:
         t0 = time.perf_counter()
         if cache is None:
             cache = make_prompt_cache(self.model)
+            if self.kv_bits in (4, 8):
+                cache = [
+                    c.to_quantized(group_size=self.kv_group_size, bits=self.kv_bits)
+                    if isinstance(c, KVCache) and hasattr(c, "to_quantized")
+                    else c
+                    for c in cache
+                ]
         last_logits = None
         tail_h = prev_tail_hidden
         prefix_hist = list(prev_token_ids[-8:]) if prev_token_ids else []

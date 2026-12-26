@@ -27,7 +27,8 @@ from batcher import ContinuousBatchScheduler
 from engine import DEFAULT_DRAFT_DIR, DEFAULT_ENGRAM_ADAPTER, ForkMindEngine, GLIMMER_DIR, GLIMMER_LORA
 from harness import ForkMindHarness
 from profiles import clean_model_output, format_chat_with_boundary
-from rescue import KnowledgeRescue, PeerOracleClient
+from rescue import KnowledgeRescue, PeerOracleClient, SearXNGClient
+from structured import extract_and_validate_json, parse_tool_calls, prepare_messages_for_tools_and_schema
 from udr import ForkMindUDR, HybridKnowledgeIndex
 
 
@@ -94,6 +95,9 @@ class ForkMindState:
         peer_url: Optional[str] = None,
         peer_model: Optional[str] = None,
         peer_api_key: str = "",
+        search_url: Optional[str] = None,
+        cache_dir: Optional[str] = None,
+        kv_bits: Optional[int] = None,
         served_model_name: Optional[str] = None,
         max_batch_size: int = 8,
     ):
@@ -102,6 +106,8 @@ class ForkMindState:
             adapter_path=adapter_path,
             draft_model_dir=draft_model_dir,
             engram_adapter_path=engram_adapter_path,
+            cache_dir=cache_dir,
+            kv_bits=kv_bits,
         )
         self.profile = self.engine.profile
         self.served_model_name = served_model_name or self.profile.default_served_name
@@ -109,8 +115,9 @@ class ForkMindState:
         self.docs = load_knowledge_dir(knowledge_dir)
         self.index = HybridKnowledgeIndex(self.docs)
         self.udr = ForkMindUDR(self.engine, self.index)
+        self.search_client = SearXNGClient(search_url) if search_url else None
         self.peer = PeerOracleClient(peer_url, model_id=peer_model, api_key=peer_api_key) if peer_url else None
-        self.rescue = KnowledgeRescue(self.index, peer=self.peer)
+        self.rescue = KnowledgeRescue(self.index, search_client=self.search_client, peer=self.peer)
         self.scheduler = ContinuousBatchScheduler(self.engine, max_batch_size=max_batch_size)
 
     def add_knowledge_dir(self, folder: str) -> int:
@@ -163,7 +170,7 @@ def make_handler(state: ForkMindState):
             if self.path == "/health":
                 self._send_json(200, {
                     "status": "ok",
-                    "engine": "ForkMind-v1.0",
+                    "engine": "ForkMind-v1.4",
                     "served_model": primary_id,
                     "model_family": state.profile.family,
                     "model_type": state.profile.model_type,
@@ -172,6 +179,9 @@ def make_handler(state: ForkMindState):
                     "engram_enabled": state.engine.engram is not None,
                     "engram_mode": state.engine.engram.mode if state.engine.engram else "off",
                     "peer_oracle": state.peer.model_id if state.peer else None,
+                    "search_url": state.search_client.base_url if state.search_client else None,
+                    "cache_dir": str(state.engine.cache_dir) if state.engine.cache_dir else None,
+                    "kv_bits": state.engine.kv_bits,
                     "active_batch_size": state.scheduler.active_batch_size,
                     "queue_depth": state.scheduler.queue_depth,
                     "batch_stats": state.scheduler.stats,
@@ -185,12 +195,13 @@ def make_handler(state: ForkMindState):
                 self._send_json(200, {"object": "list", "data": MODELS})
             elif self.path == "/v1/stats":
                 self._send_json(200, {
-                    "engine": "ForkMind-v1.0",
+                    "engine": "ForkMind-v1.4",
                     "served_model": primary_id,
                     "model_family": state.profile.family,
                     "dflash_enabled": state.engine.draft is not None,
                     "engram_enabled": state.engine.engram is not None,
                     "peer_oracle": state.peer.model_id if state.peer else None,
+                    "search_url": state.search_client.base_url if state.search_client else None,
                     "active_batch_size": state.scheduler.active_batch_size,
                     "queue_depth": state.scheduler.queue_depth,
                     "batch_stats": state.scheduler.stats,
@@ -219,7 +230,13 @@ def make_handler(state: ForkMindState):
                 return
 
             model_id = body.get("model", primary_id)
-            messages = body.get("messages", [])
+            raw_messages = body.get("messages", [])
+            tools = body.get("tools")
+            tool_choice = body.get("tool_choice")
+            response_format = body.get("response_format")
+            messages = prepare_messages_for_tools_and_schema(
+                raw_messages, tools=tools, tool_choice=tool_choice, response_format=response_format
+            )
             max_tokens = int(body.get("max_tokens", 1024))
             temperature = float(body.get("temperature", 0.0))
             top_p = float(body.get("top_p", 0.95))
@@ -258,7 +275,9 @@ def make_handler(state: ForkMindState):
 
             # Direct batched/speculative path (Continuous Batching + Prefix KV + DFlash-2 + Streaming Lookahead Rescue)
             use_direct_fast = (
-                model_id in ("forkmind-fast", "forkmind-engram")
+                bool(tools)
+                or bool(response_format)
+                or model_id in ("forkmind-fast", "forkmind-engram")
                 or len(messages) > 2
                 or (sys_prompt is not None and len(sys_prompt) > 250)
                 or (model_id in (primary_id, "forkmind") and (enable_think or classify_prompt(user_prompt) == "general"))
@@ -444,10 +463,35 @@ def make_handler(state: ForkMindState):
                 raw_text = state.engine.tok.decode(gen_ids, skip_special_tokens=True).strip()
                 text, reasoning_text = clean_model_output(raw_text, state.profile, keep_thinking=enable_think)
 
+                # Tool calls & Structured JSON extraction
+                parsed_tool_calls, rem_text = parse_tool_calls(text, tools) if tools else ([], text)
+                finish_reason = "tool_calls" if parsed_tool_calls else "stop"
+                if parsed_tool_calls:
+                    text = rem_text or None
+                elif response_format:
+                    text, json_ok = extract_and_validate_json(text, response_format)
+                    if not json_ok:
+                        # Fast 1-shot schema repair via primary engine
+                        repair_msgs = messages + [
+                            {"role": "assistant", "content": raw_text},
+                            {"role": "user", "content": "Your previous output was not valid JSON matching the required schema. Output ONLY the corrected valid JSON object."},
+                        ]
+                        r_ids, r_sb = format_chat_with_boundary(state.engine.tok, state.profile, repair_msgs, enable_think=False)
+                        rq, _ = state.scheduler.submit_decode(r_ids, system_boundary=r_sb, max_tokens=max_tokens, temperature=0.0, priority=priority, engram_mode="off")
+                        r_toks = []
+                        while True:
+                            rev = rq.get()
+                            if rev.kind == "token":
+                                r_toks.append(rev.tok_id)
+                            elif rev.kind in ("done", "error"):
+                                break
+                        repaired, _ = clean_model_output(state.engine.tok.decode(r_toks, skip_special_tokens=True), state.profile, keep_thinking=False)
+                        text, _ = extract_and_validate_json(repaired, response_format)
+
                 rescue_source = "none"
                 rescue_reason = "confident"
                 early_max_H = round(max(entropies[:10]), 4) if entropies else 0.0
-                if rescue_mode != "off" and not enable_think:
+                if rescue_mode != "off" and not enable_think and not tools and not response_format:
                     allow_ent = (rescue_mode == "on") or (len(sys_prompt or "") <= 800 and len(messages) <= 4)
                     trig, rescue_reason, early_max_H = state.rescue.detect_uncertainty(
                         entropies, gen_ids, allow_entropy_trigger=allow_ent
@@ -463,7 +507,9 @@ def make_handler(state: ForkMindState):
                         if rescued:
                             text = rescued
 
-                msg_obj = {"role": "assistant", "content": text}
+                msg_obj: dict = {"role": "assistant", "content": text}
+                if parsed_tool_calls:
+                    msg_obj["tool_calls"] = parsed_tool_calls
                 if reasoning_text:
                     msg_obj["reasoning_content"] = reasoning_text
                 comp_tokens = len(gen_ids)
@@ -471,7 +517,7 @@ def make_handler(state: ForkMindState):
                 max_h = round(max(entropies), 4) if entropies else 0.0
                 self._send_json(200, {
                     "id": cid, "object": "chat.completion", "created": created, "model": model_id,
-                    "choices": [{"index": 0, "message": msg_obj, "finish_reason": "stop"}],
+                    "choices": [{"index": 0, "message": msg_obj, "finish_reason": finish_reason}],
                     "usage": {
                         "prompt_tokens": prompt_tokens,
                         "completion_tokens": comp_tokens,
@@ -559,6 +605,9 @@ def main() -> None:
     ap.add_argument("--peer-url", default=None, help="Optional OpenAI-compatible Peer Oracle URL for uncertainty rescue")
     ap.add_argument("--peer-model", default=None, help="Optional Peer Oracle model ID (auto-detected if omitted)")
     ap.add_argument("--peer-api-key", default="")
+    ap.add_argument("--search-url", default=None, help="Optional local SearXNG URL for Tier-1.5 live web search rescue")
+    ap.add_argument("--cache-dir", default=None, help="Optional SSD directory for persistent Prefix KV Cache across restarts")
+    ap.add_argument("--kv-bits", type=int, default=None, choices=[4, 8], help="Optional KV cache quantization bits (4 or 8)")
     ap.add_argument("--max-batch-size", type=int, default=8, help="Max concurrent GPU batch size (Continuous Batching)")
     ap.add_argument("--knowledge-dir", default=None)
     args = ap.parse_args()
@@ -591,6 +640,7 @@ def main() -> None:
         args.model_dir, adapter, args.knowledge_dir,
         draft_model_dir=draft_dir, engram_adapter_path=engram_path,
         peer_url=args.peer_url, peer_model=args.peer_model, peer_api_key=args.peer_api_key,
+        search_url=args.search_url, cache_dir=args.cache_dir, kv_bits=args.kv_bits,
         served_model_name=args.served_model_name, max_batch_size=args.max_batch_size,
     )
     print(

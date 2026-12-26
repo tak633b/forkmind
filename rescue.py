@@ -12,10 +12,11 @@ from __future__ import annotations
 import json
 import re
 import time
+import urllib.parse
 import urllib.request
 from typing import Optional, Sequence
 
-from harness import strip_thinking
+from profiles import clean_model_output, format_chat_with_boundary
 from udr import HybridKnowledgeIndex
 
 
@@ -90,25 +91,79 @@ class PeerOracleClient:
             content = (msg.get("content") or "").strip()
             if not content:
                 return None
-            content = strip_thinking(content)
+            content = re.sub(r"<think>.*?</think>", "", content, flags=re.S).strip()
+            if "to=user" in content:
+                content = content.split("to=user", 1)[1]
             content = re.sub(r"^(?:to=\w+\s*|<\|[^|]+\|>\s*)+", "", content).strip()
             return content or None
         except Exception:
             return None
 
 
+class SearXNGClient:
+    """Generic local SearXNG JSON search client for Tier-1.5 live factual grounding."""
+
+    _NOISE_RE = re.compile(
+        r"(?:人名のみ|簡潔に|一言で|日本語で|英語で)*(?:答えて|教えてください|回答してください|回答せよ)[。．.!！?？]*$"
+        r"|(?:Answer|Reply)\s+(?:concisely|briefly|in one word)[^.?!]*[.?!]*$",
+        flags=re.I,
+    )
+
+    def __init__(self, base_url: str, max_results: int = 4, timeout_sec: float = 5.0):
+        self.base_url = base_url.rstrip("/")
+        self.max_results = max(1, int(max_results))
+        self.timeout_sec = float(timeout_sec)
+
+    def _clean_query(self, prompt: str) -> str:
+        q = prompt.strip().splitlines()[0].strip()
+        q = self._NOISE_RE.sub("", q).strip()
+        return q[:160]
+
+    def search(self, prompt: str) -> list[dict[str, str]]:
+        q = self._clean_query(prompt)
+        if not q:
+            return []
+        url = f"{self.base_url}/search?q={urllib.parse.quote(q)}&format=json"
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "ForkMind/1.1"}, method="GET")
+            with urllib.request.urlopen(req, timeout=self.timeout_sec) as r:
+                data = json.loads(r.read().decode("utf-8"))
+        except Exception:
+            return []
+
+        snippets: list[dict[str, str]] = []
+        for ib in (data.get("infoboxes") or [])[:1]:
+            txt = (ib.get("content") or "").strip()
+            if txt:
+                snippets.append({"title": ib.get("infobox", "Infobox"), "text": txt[:450]})
+        for res in (data.get("results") or []):
+            title = (res.get("title") or "").strip()
+            content = (res.get("content") or "").strip()
+            if title or content:
+                snippets.append({"title": title[:120], "text": content[:400]})
+            if len(snippets) >= self.max_results:
+                break
+        return snippets
+
+
 class KnowledgeRescue:
-    """Two-tier uncertainty-triggered rescue: Local UDR index -> Optional Peer Oracle."""
+    """Three-tier uncertainty-triggered rescue:
+      Tier 1  : Local UDR knowledge index
+      Tier 1.5: Optional local SearXNG web search grounding
+      Tier 2  : Optional OpenAI-compatible Peer Oracle
+    """
 
     def __init__(
         self,
         index: HybridKnowledgeIndex,
+        search_client: Optional[SearXNGClient] = None,
         peer: Optional[PeerOracleClient] = None,
         entropy_max_thresh: float = 2.20,
         entropy_mean_thresh: float = 0.65,
         udr_score_thresh: float = 8.0,
     ):
         self.index = index
+        self.search_client = search_client
         self.peer = peer
         self.entropy_max_thresh = entropy_max_thresh
         self.entropy_mean_thresh = entropy_mean_thresh
@@ -117,6 +172,7 @@ class KnowledgeRescue:
             "rescue_checked": 0,
             "rescue_triggered": 0,
             "rescue_udr_hits": 0,
+            "rescue_web_hits": 0,
             "rescue_peer_hits": 0,
             "rescue_loops_caught": 0,
             "rescue_entropy_caught": 0,
@@ -144,6 +200,36 @@ class KnowledgeRescue:
 
         return False, "confident", round(early_max, 4)
 
+    def _grounded_answer(
+        self,
+        engine,
+        messages: list[dict],
+        user_prompt: str,
+        ctx: str,
+        max_tokens: int,
+        temperature: float,
+        top_p: float,
+    ) -> Optional[str]:
+        grounded_msgs = list(messages[:-1]) + [
+            {
+                "role": "user",
+                "content": (
+                    f"Reference Evidence:\n{ctx}\n\n"
+                    f"Question: {user_prompt}\n"
+                    "Answer concisely and accurately based ONLY on the reference evidence above. "
+                    "Match the language of the question. "
+                    "If the reference evidence does not contain the exact answer, reply strictly with UNKNOWN."
+                ),
+            }
+        ]
+        ids, sb = format_chat_with_boundary(engine.tok, engine.profile, grounded_msgs, enable_think=False)
+        snap, _, _, _ = engine.prefill_with_prefix_cache(ids, system_boundary=sb)
+        r = engine.decode_from_snapshot(snap, max_tokens=min(max_tokens, 256), temperature=temperature, top_p=top_p)
+        ans, _ = clean_model_output(r.text, engine.profile, keep_thinking=False)
+        if ans and "unknown" not in ans.lower() and "不明" not in ans:
+            return ans
+        return None
+
     def execute(
         self,
         engine,
@@ -153,7 +239,7 @@ class KnowledgeRescue:
         temperature: float = 0.0,
         top_p: float = 0.95,
     ) -> tuple[Optional[str], str, float]:
-        """Run Tier-1 UDR -> Tier-2 Peer Oracle rescue. Returns (text, source, elapsed_sec)."""
+        """Run Tier-1 UDR -> Tier-1.5 SearXNG Web Search -> Tier-2 Peer Oracle rescue."""
         t0 = time.perf_counter()
         self.stats["rescue_triggered"] += 1
 
@@ -162,31 +248,20 @@ class KnowledgeRescue:
             hits = self.index.search(user_prompt, top_k=2)
             if hits and hits[0][0] >= self.udr_score_thresh:
                 ctx = "\n".join(f"[{d['title']}] {d['text']}" for _, d in hits if d.get("text"))
-                grounded_msgs = list(messages[:-1]) + [
-                    {
-                        "role": "user",
-                        "content": (
-                            f"Reference Context:\n{ctx}\n\n"
-                            f"Question: {user_prompt}\n"
-                            "Answer concisely based ONLY on the reference context. "
-                            "If the reference context does not contain the exact answer, reply strictly with UNKNOWN."
-                        ),
-                    }
-                ]
-                tok = engine.tok
-                try:
-                    full = tok.apply_chat_template(grounded_msgs, tokenize=False, add_generation_prompt=True, enable_thinking=False)
-                except TypeError:
-                    full = tok.apply_chat_template(grounded_msgs, tokenize=False, add_generation_prompt=True)
-                if full.endswith("<|start|>assistant"):
-                    full += " to=user<|message|>"
-                ids = list(tok.encode(full, add_special_tokens=False))
-                snap, _, _, _ = engine.prefill_with_prefix_cache(ids)
-                r = engine.decode_from_snapshot(snap, max_tokens=min(max_tokens, 256), temperature=temperature, top_p=top_p)
-                ans_u = r.text.strip()
-                if ans_u and "unknown" not in ans_u.lower() and "不明" not in ans_u:
+                ans_u = self._grounded_answer(engine, messages, user_prompt, ctx, max_tokens, temperature, top_p)
+                if ans_u:
                     self.stats["rescue_udr_hits"] += 1
                     return ans_u, "udr", round(time.perf_counter() - t0, 3)
+
+        # Tier 1.5: Local SearXNG live web search grounding
+        if self.search_client is not None and user_prompt:
+            web_hits = self.search_client.search(user_prompt)
+            if web_hits:
+                ctx = "\n".join(f"[{d['title']}] {d['text']}" for d in web_hits)
+                ans_w = self._grounded_answer(engine, messages, user_prompt, ctx, max_tokens, temperature, top_p)
+                if ans_w:
+                    self.stats["rescue_web_hits"] += 1
+                    return ans_w, "web_search", round(time.perf_counter() - t0, 3)
 
         # Tier 2: Generic Peer Oracle endpoint
         if self.peer is not None:

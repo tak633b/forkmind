@@ -14,11 +14,24 @@ Provides:
 from __future__ import annotations
 
 import json
+import math
 import re
 import threading
 import time
 from pathlib import Path
 from typing import Any, Callable, Optional
+
+# MemKernel-inspired Trust Hierarchy: User/System > Tool > Assistant
+TRUST_RANK: dict[str, int] = {
+    "system": 3,
+    "user": 3,
+    "tool": 2,
+    "assistant": 1,
+}
+
+
+def trust_for_role(role: str) -> int:
+    return TRUST_RANK.get((role or "assistant").strip().lower(), 1)
 
 
 def _tokenize_simple(text: str) -> set[str]:
@@ -50,6 +63,7 @@ class MemTSleepManager:
         memory_dir: str | Path,
         sleep_peer=None,
         on_consolidate: Optional[Callable[[list[dict[str, Any]]], None]] = None,
+        max_bytes: int = 128 * 1024,
     ):
         self.dir = Path(memory_dir)
         self.dir.mkdir(parents=True, exist_ok=True)
@@ -59,6 +73,7 @@ class MemTSleepManager:
         self.udr_export_dir.mkdir(parents=True, exist_ok=True)
         self.sleep_peer = sleep_peer
         self.on_consolidate = on_consolidate
+        self.max_bytes = max(4096, int(max_bytes))
         self._lock = threading.Lock()
 
         self.episodes: list[dict[str, Any]] = []
@@ -67,6 +82,11 @@ class MemTSleepManager:
             "episodes_total": 0,
             "episodes_pending": 0,
             "cards_total": 0,
+            "cards_bytes": 0,
+            "max_bytes": self.max_bytes,
+            "trust_blocks": 0,
+            "evictions": 0,
+            "topic_overwrites": 0,
             "sleep_runs": 0,
             "recalls": 0,
             "last_sleep_ts": None,
@@ -90,19 +110,87 @@ class MemTSleepManager:
                 self.cards = []
         self._refresh_stats()
 
+    def _cards_byte_size(self) -> int:
+        return len(json.dumps(self.cards, ensure_ascii=False).encode("utf-8"))
+
+    def _enforce_byte_budget(self) -> int:
+        """MemKernel-style OS eviction: cap consolidated store at `self.max_bytes` by evicting lowest-value cards."""
+        evicted = 0
+        now = time.time()
+        while len(self.cards) > 1 and self._cards_byte_size() > self.max_bytes:
+            # Value score: trust hierarchy dominates, then access count, then recency
+            def _val(c: dict[str, Any]) -> float:
+                tr = int(c.get("trust", trust_for_role(str(c.get("role", "user")))))
+                hits = int(c.get("hits", 0))
+                age_hr = max(0.0, (now - float(c.get("updated_ts", 0.0))) / 3600.0)
+                recency = 1.0 / (1.0 + age_hr / 24.0)
+                return tr * 10.0 + math.log1p(hits) + recency
+
+            worst_idx = min(range(len(self.cards)), key=lambda i: _val(self.cards[i]))
+            self.cards.pop(worst_idx)
+            evicted += 1
+        if evicted:
+            self.stats["evictions"] += evicted
+        return evicted
+
     def _refresh_stats(self) -> None:
         self.stats["episodes_total"] = len(self.episodes)
         self.stats["episodes_pending"] = sum(1 for e in self.episodes if not e.get("consolidated"))
         self.stats["cards_total"] = len(self.cards)
+        self.stats["cards_bytes"] = self._cards_byte_size()
 
-    def add_episode(self, text: str, role: str = "user", tags: Optional[list[str]] = None) -> dict[str, Any]:
+    def upsert_decision(self, topic: str, fact: str, role: str = "user") -> dict[str, Any]:
+        """Instant O(1) topic-slot overwrite guarded by Trust Hierarchy (User > Tool > Assistant)."""
+        topic_k = (topic or "").strip()[:60]
+        fact_s = (fact or "").strip()
+        if not topic_k or not fact_s:
+            return {"status": "ignored"}
+        new_trust = trust_for_role(role)
+        with self._lock:
+            for c in self.cards:
+                if str(c.get("topic", "")).strip().lower() == topic_k.lower():
+                    cur_trust = int(c.get("trust", trust_for_role(str(c.get("role", "user")))))
+                    if new_trust < cur_trust:
+                        self.stats["trust_blocks"] += 1
+                        return {
+                            "status": "blocked_by_trust_hierarchy",
+                            "topic": topic_k,
+                            "existing_trust": cur_trust,
+                            "attempted_trust": new_trust,
+                        }
+                    c["fact"] = fact_s
+                    c["role"] = role
+                    c["trust"] = new_trust
+                    c["updated_ts"] = time.time()
+                    self.stats["topic_overwrites"] += 1
+                    ev = self._enforce_byte_budget()
+                    self._save_state()
+                    return {"status": "overwritten", "topic": topic_k, "trust": new_trust, "evicted": ev}
+
+            self.cards.append({
+                "topic": topic_k,
+                "fact": fact_s,
+                "role": role,
+                "trust": new_trust,
+                "hits": 0,
+                "updated_ts": time.time(),
+            })
+            ev = self._enforce_byte_budget()
+            self._save_state()
+        return {"status": "inserted", "topic": topic_k, "trust": new_trust, "evicted": ev}
+
+    def add_episode(self, text: str, role: str = "user", tags: Optional[list[str]] = None, topic: Optional[str] = None) -> dict[str, Any]:
         text = (text or "").strip()
         if not text:
             return {"added": False}
+        if topic:
+            up = self.upsert_decision(topic=topic, fact=text, role=role)
+            return {"added": up.get("status") in ("inserted", "overwritten"), **up}
         ep = {
             "id": f"ep_{int(time.time() * 1000)}_{len(self.episodes)}",
             "ts": time.time(),
             "role": role,
+            "trust": trust_for_role(role),
             "text": text,
             "tags": list(tags or []),
             "consolidated": False,
@@ -124,7 +212,9 @@ class MemTSleepManager:
                 body = f"{card.get('topic', '')} {card.get('fact', '')}"
                 sc = _jaccard_overlap(q_toks, _tokenize_simple(body))
                 if sc > 0.08:
-                    scored.append((sc + 0.15, {"source": "consolidated", "score": round(sc, 3), **card}))
+                    tr = int(card.get("trust", 3))
+                    card["hits"] = int(card.get("hits", 0)) + 1
+                    scored.append((sc + 0.15 + 0.03 * tr, {"source": "consolidated", "score": round(sc, 3), **card}))
             for ep in self.episodes[-50:]:
                 if ep.get("consolidated"):
                     continue
@@ -230,9 +320,20 @@ class MemTSleepManager:
             new_cards = merged
 
         with self._lock:
+            # Enforce Trust Hierarchy during Sleep: existing higher-trust (User) cards cannot be dropped/overwritten by lower-trust pending episodes
+            max_pending_trust = max((int(e.get("trust", trust_for_role(str(e.get("role", "user"))))) for e in pending), default=1)
+            protected = [c for c in existing_cards if int(c.get("trust", 3)) > max_pending_trust]
+            merged_by_topic: dict[str, dict[str, Any]] = {}
+            for c in new_cards:
+                c.setdefault("trust", max_pending_trust)
+                c.setdefault("hits", 0)
+                merged_by_topic[str(c.get("topic", "")).strip().lower()] = c
+            for pc in protected:
+                merged_by_topic[str(pc.get("topic", "")).strip().lower()] = pc
             for e in pending:
                 e["consolidated"] = True
-            self.cards = new_cards
+            self.cards = list(merged_by_topic.values())
+            self._enforce_byte_budget()
             self.stats["sleep_runs"] += 1
             self.stats["last_sleep_ts"] = time.time()
             self._save_state()

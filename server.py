@@ -297,6 +297,16 @@ def make_handler(state: ForkMindState):
                     text=str(body.get("text", "")),
                     role=str(body.get("role", "user")),
                     tags=body.get("tags"),
+                    topic=body.get("topic"),
+                )
+                self._send_json(200, res)
+                return
+
+            if self.path == "/v1/memory/upsert":
+                res = state.memory.upsert_decision(
+                    topic=str(body.get("topic", "")),
+                    fact=str(body.get("fact") or body.get("text") or ""),
+                    role=str(body.get("role", "user")),
                 )
                 self._send_json(200, res)
                 return

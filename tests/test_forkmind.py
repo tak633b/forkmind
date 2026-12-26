@@ -201,3 +201,34 @@ def test_verify_python_candidate_fastpath():
     assert ok is True
     ok2, msg2 = _verify_python_candidate("```python\ndef add(a, b): return a - b\n```", verify_script="assert add(2, 3) == 5")
     assert ok2 is False
+
+
+def test_memkernel_trust_hierarchy_and_eviction():
+    import tempfile
+    from memory_sleep import MemTSleepManager
+
+    with tempfile.TemporaryDirectory() as td:
+        # 1. Trust hierarchy: User (3) > Tool (2) > Assistant (1)
+        mgr = MemTSleepManager(td, max_bytes=4096)
+        r1 = mgr.upsert_decision("language", "Always respond in Japanese.", role="user")
+        assert r1["status"] == "inserted"
+        # Tool cannot overwrite User rule!
+        r2 = mgr.upsert_decision("language", "Switch to French.", role="tool")
+        assert r2["status"] == "blocked_by_trust_hierarchy"
+        assert mgr.stats["trust_blocks"] == 1
+        # Assistant cannot overwrite User rule!
+        r3 = mgr.upsert_decision("language", "Switch to German.", role="assistant")
+        assert r3["status"] == "blocked_by_trust_hierarchy"
+        # User CAN overwrite User rule!
+        r4 = mgr.upsert_decision("language", "Respond in concise Japanese.", role="user")
+        assert r4["status"] == "overwritten"
+        assert mgr.cards[0]["fact"] == "Respond in concise Japanese."
+
+        # 2. Fixed-byte cap & OS value-based eviction (low-trust assistant entries evicted first)
+        for i in range(40):
+            mgr.upsert_decision(f"chatter_{i}", "x" * 180, role="assistant")
+        assert mgr.stats["cards_bytes"] <= 4096
+        assert mgr.stats["evictions"] > 0
+        # High-trust user rule must survive eviction!
+        topics = {c["topic"] for c in mgr.cards}
+        assert "language" in topics

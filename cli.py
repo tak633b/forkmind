@@ -113,12 +113,12 @@ def main() -> None:
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p_up = sub.add_parser("up", help="Launch the entire ForkMind multi-model fleet in one command")
-    p_up.add_argument("--profile", choices=["full", "lite"], default="full")
+    p_up.add_argument("--profile", choices=["full", "fast", "lite"], default="full")
     p_up.add_argument("--config", default=None)
     p_up.add_argument("--wait", type=int, default=90)
 
     p_st = sub.add_parser("status", help="Show live status of all fleet nodes")
-    p_st.add_argument("--profile", choices=["full", "lite"], default="full")
+    p_st.add_argument("--profile", choices=["full", "fast", "lite"], default="full")
     p_st.add_argument("--config", default=None)
 
     sub.add_parser("down", help="Stop all managed fleet nodes")

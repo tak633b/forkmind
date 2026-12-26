@@ -73,6 +73,23 @@ Evaluated on 10 competition-level Math + Tricky Python Execution tasks (`benchma
 
 > **Design Rule**: A Commander model must cross a reasoning-intelligence threshold to lift a 30B worker on hard math/coding (`1.7B–4B` non-reasoning models stay flat or degrade; `9B` unlocks 5/5 coding; `Neutrino-2 4.84 GB` and `Qwen4-35B` jump straight to **`10/10`**!).
 
+#### C. Local `ForkMind Council (N = 2)` vs. 8 Cloud Models (`HARD_10`, `benchmarks/bench_cloud_vs_local_hard10.py`)
+
+| Model | Host / Tier | Score | Math (5) | Python Exec (5) | Avg Latency | Peak / Notes |
+|---|---|---:|---:|---:|---:|---|
+| 🏆 **`ForkMind Council` (`N=2` + `Qwen4-35B`)** | **100% Local (M5 Max)** | **`10/10`** | **`5/5`** | **`5/5`** | **`2.42 s`** | **Fastest overall (`2.2×–8.2×` vs cloud)** |
+| 🏆 **`ForkMind Council` (`N=2` + `Neutrino-2 4.84 GB`)** | **100% Local (M5 Max)** | **`10/10`** | **`5/5`** | **`5/5`** | **`4.07 s`** | **Beats every tested cloud model in latency** |
+| `GLM-5.3-Flash` | Cloud (OpenCode Go) | `10/10` | `5/5` | `5/5` | `5.27 s` | `max 17.02 s` |
+| `DeepSeek-V4.1-Flash` | Cloud (OpenCode Free) | `10/10` | `5/5` | `5/5` | `9.14 s` | `max 41.22 s` |
+| `Gemini-3-Flash` | Cloud (Gemini AI Pro CLI) | `10/10` | `5/5` | `5/5` | `10.82 s` | `max 62.15 s` |
+| `Gemini-4-Argon` | Cloud (OpenCode Go) | `10/10` | `5/5` | `5/5` | `19.79 s` | `max 76.43 s` |
+| `MiMo-V2.6-Flash` | Cloud (OpenCode Free) | `9/10` | `5/5` | `4/5` | `6.03 s` | `max 7.86 s` (missed `H9`) |
+| `Kimi-K3.2-Flash` | Cloud (OpenCode Go) | `9/10` | `5/5` | `4/5` | `6.87 s` | `max 11.95 s` (missed `H8`) |
+| `Nemotron-3.5-Super-VL` | Cloud (OpenCode Free) | `9/10` | `5/5` | `4/5` | `13.40 s` | `max 40.61 s` (missed `H9`) |
+| `Hunyuan-4-Flash` | Cloud (OpenCode Free) | `8/10` | `5/5` | `3/5` | `8.10 s`* | `H9`/`H10` 120s timeout (`10.13 s` avg on 8 ok) |
+
+*(Note: `ForkMind Council (N=2)` matches the top 4 cloud models at **`10/10`**, beats the other 4 cloud models outright in accuracy, and runs **`1.3×–8.2×` faster** than all 8 cloud endpoints with zero 17–76 s cloud latency spikes or API timeouts.)*
+
 ### 3. Verifier Size & Family Ablation (10 Cognitive-Trap & Math Problems)
 
 | Architecture | Score | Avg Latency | Extra RAM | Key Finding |
@@ -83,7 +100,7 @@ Evaluated on 10 competition-level Math + Tricky Python Execution tasks (`benchma
 | `Glimmer ×3` → `Qwen3-1.7B` Thinking Judge | `10/10 (100%)` | `3.80 s` | `3.4 GB` | Even a 1.7B thinking verifier overturns unanimous 30B traps |
 | 🏆 **`Glimmer ×3` → `Neutrino-2` (4.84 GB) Judge** | **`10/10 (100%)`** | **`2.24 s`** | **`4.84 GB`** | **10/10 exact answers, zero `<think>` leakage, 1.7× faster** |
 
-### 3. Broader Reasoning, Coding & Factual Benchmarks (`Glimmer 1.5-30B QAT 4-bit + LoRA v4`)
+### 4. Broader Reasoning, Coding & Factual Benchmarks (`Glimmer 1.5-30B QAT 4-bit + LoRA v4`)
 
 | Benchmark | Standalone | **ForkMind** | Highlight |
 |---|---:|---:|---|
@@ -93,7 +110,7 @@ Evaluated on 10 competition-level Math + Tricky Python Execution tasks (`benchma
 | **`BigCodeBench-Hard` (20 tasks, cross-model)** | `2/20 (10.0%)` | **`3/20 (15.0%)`** | **`+50%` relative lift** via Cross-Model Adversarial Review |
 | **30-Item EN+JA Factual NLL (`Zero-Copy Engram`)** | `ALL 2.3863 / JA 1.3992` | **`ALL 2.3841 / JA 1.3935`** | `52 MB` FP16 Qwen4 PLE adapter, `0 GB` extra VRAM, ~0 ms warm overhead |
 
-### 4. Serving Throughput & Latency (`ForkMind v1.7`, Live HTTP/SSE)
+### 5. Serving Throughput & Latency (`ForkMind v1.7`, Live HTTP/SSE)
 
 | Workload | Metric | Result |
 |---|---|---|
@@ -171,6 +188,9 @@ python cli.py bench  --url http://127.0.0.1:18940
 **ForkMind v1.7** は、**「ローカル LLM が束になってクラウドに挑む」** ための Apple Silicon（MLX）モノリシック推論エンジンです。
 
 - **1プロセス・追加 VRAM 0 GB で 3 並列合議（`forkmind-council`）**：Prefix KV を1回だけ Prefill して **Batched DFlash-2** で 3 つの異なる視点ブランチを同時並列生成し、別系統の小型推論ジャッジ（`Neutrino-2` 4.84 GB 等）で検証・統合。
+- **クラウド主要 8 モデルとの `HARD_10`（難問数学 5 ＋ Python 実行 5）対決**：
+  - **`ForkMind Council (N=2)`** は `Qwen4-35B` 司令塔で **`10/10（平均 2.42 秒）`**、`Neutrino-2 (4.84 GB)` 司令塔で **`10/10（平均 4.07 秒）`**。
+  - `GLM-5.3-Flash`（`10/10`, `5.27 秒`）・`DeepSeek-V4.1-Flash`（`10/10`, `9.14 秒`）・`Gemini-3-Flash`（`10/10`, `10.82 秒`）・`Gemini-4-Argon`（`10/10`, `19.79 秒`）と同点 100% を達成しつつ **1.3〜8.2 倍高速**で、`MiMo-V2.6-Flash` / `Kimi-K3.2-Flash` / `Nemotron-3.5-Super-VL`（各 `9/10`）や `Hunyuan-4-Flash`（`8/10`）には精度・速度の両面で勝利。
 - **クラウド `DeepSeek-V4.1-Flash` とのガチンコ15問対決**：
   - `Solo Glimmer 1.5`：`10/15 (66.7%)`、`Solo Neutrino-2`：`12/15 (80.0%)`
   - **`ForkMind Council`：`14/15 (93.3%)`**（**論理罠 `5/5`・難問数学 `5/5` でクラウドと同点**、平均 **`3.64 秒`** でクラウド `6.30 秒` の **1.73倍高速**・完全ローカル無制限）。

@@ -94,28 +94,47 @@ Evaluated on 10 competition-level Math + Tricky Python Execution tasks (`benchma
 
 *(Note: `ForkMind Council (N=2)` matches the top 4 cloud models at **`10/10`**, beats the other 4 cloud models outright in accuracy, and runs **`1.3×–8.2×` faster** than all 8 cloud endpoints with zero 17–76 s cloud latency spikes or API timeouts.)*
 
-#### D. Non-Saturated Hard Benchmarks: `BigCodeBench-Hard` (20) & `ARC-AGI-1` (20) — Combinatorial Matrix, `SmolSwarm-9B` & v2.0 Shared Blackboard (`benchmarks/bench_combinatorial_matrix.py`, `benchmarks/bench_v19_auto_council.py`)
+### 3. Real-World Python Engineering: `BigCodeBench-Hard` (20 Official `unittest` Tasks)
 
-| Architecture / Model | `HARD_10` (10) | `BigCodeBench-Hard` (20) | `ARC-AGI-1` (20) | Key Takeaway |
-|---|---:|---:|---:|---|
-| `ForkMind` `Glimmer×2 → Neutrino-2` (`preset="fast"`) | 🏆 **`10/10`** (`4.07s`) | `3/20` (`5.42s`) | `3/20` (`9.65s`) | Fastest math/algo baseline (`4.07s`) |
-| `ForkMind` `SmolSwarm-9B×2 → Neutrino-2` (`preset="lite"`, **10.5 GB total**) | — | `3/20` (`17.31s`) | — | **Matches 30B `Glimmer×2` in 10.5 GB RAM (fits 16 GB Macs!)** |
-| `ForkMind` `Neutrino-2×2 → Qwen4-35B` (Swap-C) | — | `4/20` (`5.72s`) | `2/20` (`9.31s`) | Ties cloud `GLM-5.3-Flash` on BCB (`1.45×` faster) |
-| `ForkMind` `(Qwen4 + Neutrino-2) → SmolSwarm-9B` (M5) | — | `4/20` (`17.36s`) | — | Even a 9B Judge ties cloud `GLM-5.3-Flash` on BCB |
-| 🏆 **`ForkMind` `(Qwen4(auto) + SmolSwarm-9B) → Neutrino-2` (`preset="code"`, M6)** | — | 🏆 **`6/20 (30%)`** (`12.32s`) | — | **100% deterministic (`temp=0.0`), beats Cloud `GLM-5.3-Flash` (`4/20`) by +50%!** |
-| 🏆 **`ForkMind` `Qwen4-35B×2 (Auto-Effort 2560) → Neutrino-2` (Swap-B)** | — | 🏆 **`6/20 (30%)`** (`7.25s`) | `2/20` (`14.59s`) | **Fastest `6/20` on BCB (`1.15×` faster than Cloud `GLM-5.3-Flash`)** |
-| 🏆 **`ForkMind v2.0` 4-Model Swarm + R2 Shared Blackboard (`preset="verify"`)** | — | — | 🏆 **`6/20 (30%)`** (`75.38s`) | **Doubles local `ARC-AGI` (`3/20 → 6/20`) via R2 Blackboard Repair!** |
-| **`SmolSwarm-9B` (`5.68 GB` Q4_K_M, `Team@4` Shared Blackboard)** | **`10/10`** (`22.58s`)<br>*(solo `5/10`)* | `2/20` (`29.09s`) | `4/20 (20%)` (`56.04s`) | **9B jumps `1/5 → 5/5` math via blackboard; solves 2 unique ARC tasks** |
-| Cloud `GLM-5.3-Flash` (OpenCode Go) | `10/10` (`5.27s`) | `4/20` (`8.31s`) | `14/20` (`29.67s`) | Strong deep spatial reasoning (`max 106.6s`) |
-| Cloud `Gemini-3-Flash` (AI Pro CLI) | `10/10` (`10.82s`) | `0/3`* *(rate-limited)* | 🏆 **`18/20 (90%)`** (`36.12s`) | `18/18` on all completed ARC tasks (`2` timed out at 120s) |
+Full combinatorial matrix & role-swap results (`benchmarks/bench_combinatorial_matrix.py`, `benchmarks/bench_heterogeneous_council.py`, `benchmarks/bench_arc_bcb_council_vs_cloud.py`). Note: 2 of the 20 tasks (`BigCodeBench/287`, `313`) require the optional `faker` package not installed in the sandbox, making the effective ceiling `18/20`.
 
-> **v2.0 Auto-Routed Swarm Presets (`"preset": "auto" | "fast" | "code" | "verify" | "lite"`)**:
-> 1. **`preset="code"` (`M6`: `Qwen4(auto)` + `SmolSwarm-9B` → `Neutrino-2`)**: 100% deterministic (`temp=0.0`) **`6/20 (30%)`** on `BigCodeBench-Hard`, beating Cloud `GLM-5.3-Flash` (`4/20`) by +50% relative!
-> 2. **`preset="verify"` (4-Model Swarm + Round-2 Shared Blackboard Repair)**: Doubles local `ARC-AGI-1` from `3/20 → 6/20 (30%)` by combining `Glimmer` + `Qwen4(auto)` + `Neutrino-2` + `SmolSwarm-9B×2` with Round-2 error-diff blackboard repair.
-> 3. **`preset="lite"` (`SmolSwarm-9B×2` → `Neutrino-2`, 10.5 GB total)**: Matches 30B `Glimmer×2` (`3/20` BCB) inside a 16 GB unified-memory Mac.
-> 4. **Honest Local vs. Cloud Boundary**: Local ensembles match/beat cloud on competition math, algorithms (`HARD_10` `10/10`), and real-world Python (`BigCodeBench-Hard` `6/20` vs `4/20`), while frontier cloud models still dominate pure abstract 2D spatial reasoning (`ARC-AGI-1` `14–18/20`).
+| Architecture / Model | Host / RAM | Score (20) | Avg Latency | Passed Task IDs |
+|---|---|---:|---:|---|
+| 🏆 **`ForkMind` `preset="code"` (`M6`: `Qwen4(auto)` + `SmolSwarm-9B` → `Neutrino-2`)** | **100% Local (`temp=0.0`)** | **`6/20 (30%)`** | `12.32 s` | `13, 19, 129, 308, 310, 368` |
+| 🏆 **`ForkMind` `Swap-B` (`Qwen4-35B×2 Auto-Effort 2560` → `Neutrino-2`)** | **100% Local** | **`6/20 (30%)`** | **`7.25 s`** | `13, 19, 129, 308, 310, 368` |
+| `ForkMind` `Swap-C` (`Neutrino-2×2` → `Qwen4-35B` Judge) | 100% Local | `4/20 (20%)` | **`5.72 s`** | `19, 123, 129, 310` |
+| `ForkMind` `M5` (`Qwen4(auto)` + `Neutrino-2` → `SmolSwarm-9B` Judge) | 100% Local | `4/20 (20%)` | `17.36 s` | `13, 19, 129, 308` |
+| Cloud `GLM-5.3-Flash` (OpenCode Go) | Cloud | `4/20 (20%)` | `8.31 s` | `13, 19, 308, 368` |
+| `ForkMind` `preset="fast"` (`Glimmer×2` → `Neutrino-2` / `Qwen4`) | 100% Local | `3/20 (15%)` | `3.84–5.42 s` | `13, 19, 147` |
+| `ForkMind` `preset="lite"` (`M4`: `SmolSwarm-9B×2` → `Neutrino-2`) | **100% Local (10.5 GB)** | `3/20 (15%)` | `17.31 s` | `19, 129, 368` |
+| `ForkMind` `M1` (`Qwen4×2` → `SmolSwarm-9B`) / `M2` (`Glimmer×2` → `SmolSwarm-9B`) | 100% Local | `3/20 (15%)` | `11.6–14.6 s` | `19, 129, 308` / `13, 19, 147` |
+| Solo `Glimmer 1.5-30B` / Solo `Qwen4-35B` / Solo `Neutrino-2 (8k)` / `SmolSwarm-9B (Team@4)` | 100% Local | `2/20 (10%)` | `2.17–29.1 s` | Complementary union: **`8/20 (40%)`** |
+| Cloud `Gemini-3-Flash` (AI Pro CLI) | Cloud | `0/3`* | `4.21 s` | Hit CLI rate limit on task 4 |
 
-### 3. Verifier Size & Family Ablation (10 Cognitive-Trap & Math Problems)
+> **Key Finding (`BigCodeBench-Hard`)**: **Think-Budget Capping Rescue** (`think_budget=2560`) doubled `Swap-B` from `3/20 → 6/20 (30%)`, and our deterministic **`M6` (`Qwen4(auto)` + `SmolSwarm-9B` → `Neutrino-2`)** also hits **`6/20 (30%)`** — **beating Cloud `GLM-5.3-Flash` (`4/20`, `8.31 s`) by +50% relative**!
+
+---
+
+### 4. Abstract Spatial Reasoning: `ARC-AGI-1` Public Eval (20 Tasks, Program Synthesis)
+
+Zero-leak evaluation: models synthesize `def transform(grid)` verified strictly against public `train` input/output pairs, graded on hidden `test` exact grid match (`benchmarks/bench_v19_auto_council.py`, `benchmarks/bench_smolswarm_9b.py`, `benchmarks/bench_arc_bcb_council_vs_cloud.py`).
+
+| Architecture / Model | Host / Mode | Score (20) | Avg Latency | Passed Task IDs |
+|---|---|---:|---:|---|
+| Cloud `Gemini-3-Flash` (AI Pro CLI) | Cloud (Deep Think) | 🏆 **`18/20 (90%)`** | `36.12 s` | `18/18` on all tasks completing `<120s` (`2` timed out) |
+| Cloud `GLM-5.3-Flash` (OpenCode Go) | Cloud (Deep Think) | **`14/20 (70%)`** | `29.67 s` | `max 106.56 s` |
+| 🏆 **`ForkMind v2.0` `preset="verify"` (4-Model Swarm + R2 Shared Blackboard Repair)** | **100% Local** | **`6/20 (30%)`** | `75.38 s` | `00576224, 0c786b71, 2072aba6, 27a77e38, 332efdb3, 34b99a2b` |
+| `ForkMind` 3-Model Heterogeneous Verified (`Glimmer`+`Qwen4(auto)`+`Neutrino-2`) | 100% Local (1-round) | `4/20 (20%)` | `22.42 s` | `00576224, 0c786b71, 2072aba6, 332efdb3` |
+| **`SmolSwarm-9B` (`5.68 GB` Q4_K_M, `Team@4` Shared Blackboard + Verify)** | **100% Local (9B)** | **`4/20 (20%)`** | `56.04 s` | `15696249, 2072aba6, 332efdb3, 34b99a2b` *(2 unique solves!)* |
+| `ForkMind` `Glimmer×2 → Neutrino-2` / Solo `Qwen4-35B` / Solo `Neutrino-2 (8k + repair)` | 100% Local | `3/20 (15%)` | `9.2–31.3 s` | Complementary 4-model union: **`8/20 (40%)`** |
+| `ForkMind` `Swap-B` (`Qwen4×2 Auto-Effort`) / `Swap-C` (`Neutrino-2×2`) | 100% Local | `2/20 (10%)` | `9.3–14.6 s` | `2072aba6, 332efdb3` |
+| Cloud `DeepSeek-V4.1-Flash` (Free) | Cloud | `0/7`* | — | Timed out (`>120 s`) on 7 consecutive ARC tasks |
+
+> **Honest Local vs. Cloud Boundary (`ARC-AGI-1`)**: Even with 30–60 s local deep thinking, individual 9B–35B local models plateau at `2–4/20`, whereas frontier cloud models (`Gemini-3-Flash 18/20`, `GLM-5.3-Flash 14/20`) dominate pure 2D spatial abstraction. Combining all 4 complementary local models with **Round-2 Shared Blackboard Repair (`preset="verify"`)** doubles local performance from **`3/20 → 6/20 (30%)`** (4-model verified union **`8/20 = 40%`**).
+
+---
+
+### 5. Verifier Size & Family Ablation (10 Cognitive-Trap & Math Problems)
 
 | Architecture | Score | Avg Latency | Extra RAM | Key Finding |
 |---|---:|---:|---:|---|
@@ -125,7 +144,7 @@ Evaluated on 10 competition-level Math + Tricky Python Execution tasks (`benchma
 | `Glimmer ×3` → `Qwen3-1.7B` Thinking Judge | `10/10 (100%)` | `3.80 s` | `3.4 GB` | Even a 1.7B thinking verifier overturns unanimous 30B traps |
 | 🏆 **`Glimmer ×3` → `Neutrino-2` (4.84 GB) Judge** | **`10/10 (100%)`** | **`2.24 s`** | **`4.84 GB`** | **10/10 exact answers, zero `<think>` leakage, 1.7× faster** |
 
-### 4. Broader Reasoning, Coding & Factual Benchmarks (`Glimmer 1.5-30B QAT 4-bit + LoRA v4`)
+### 6. Broader Reasoning, Coding & Factual Benchmarks (`Glimmer 1.5-30B QAT 4-bit + LoRA v4`)
 
 | Benchmark | Standalone | **ForkMind** | Highlight |
 |---|---:|---:|---|
@@ -135,7 +154,7 @@ Evaluated on 10 competition-level Math + Tricky Python Execution tasks (`benchma
 | **`BigCodeBench-Hard` (20 tasks, official `unittest`)** | `2/20 (10.0%)` | **`6/20 (30.0%)`** | **`3.0×` lift** via `preset="code"` (`Qwen4(auto)` + `SmolSwarm-9B` → `Neutrino-2`, beats Cloud `GLM-5.3-Flash 4/20`) |
 | **30-Item EN+JA Factual NLL (`Zero-Copy Engram`)** | `ALL 2.3863 / JA 1.3992` | **`ALL 2.3841 / JA 1.3935`** | `52 MB` FP16 Qwen4 PLE adapter, `0 GB` extra VRAM, ~0 ms warm overhead |
 
-### 5. Serving Throughput & Latency (`ForkMind v2.0`, Live HTTP/SSE)
+### 7. Serving Throughput & Latency (`ForkMind v2.0`, Live HTTP/SSE)
 
 | Workload | Metric | Result |
 |---|---|---|
@@ -230,8 +249,8 @@ python cli.py bench  --url http://127.0.0.1:18940
 - **MemT エピソード記憶 ＋ Sleep 記憶統合（`memory_sleep.py`）**：`/v1/memory/add` で蓄積したエピソードを `python cli.py sleep`（`/v1/memory/sleep`）で重複圧縮＆矛盾解消し、ライブ UDR へ自動同期。`use_memory: true` で `<1 ms` 想起。
 - **1プロセス・追加 VRAM 0 GB で並列合議（`forkmind-council`）**：Prefix KV を1回だけ Prefill して **Batched DFlash-2** で複数ブランチを同時並列生成し、別系統の推論ジャッジ（`Neutrino-2` 4.84 GB 等）で検証・統合。
 - **高難度プログラミング＆空間推論ベンチ（`BigCodeBench-Hard` 20問 / `ARC-AGI-1` 20問 — v2.0 総当たり検証）**：
-  - **`preset="code"`（`Qwen4(auto)` + `SmolSwarm-9B` → `Neutrino-2` 司令塔）** が `temp=0.0` 完全再現で `BigCodeBench-Hard` **`6/20 (30%)`** を達成し、クラウド `GLM-5.3-Flash`（`4/20`）を +50% 上回りました。
-  - **`preset="verify"`（4 モデル並列＋Round-2 共有掲示板修復）** が `ARC-AGI-1` でローカル過去最高の **`6/20 (30%)`**（従来の 2 倍）を達成。さらに **`preset="lite"`（`SmolSwarm-9B×2` → `Neutrino-2`）** は合計わずか **10.5 GB** で 30B 勢と同等の `3/20` を記録しています。
+  - **`BigCodeBench-Hard`（実務 Python `unittest` 20 問）**：`preset="code"`（`M6`: `Qwen4(auto)` + `SmolSwarm-9B` → `Neutrino-2`、`temp=0.0`）および `Swap-B`（`Qwen4×2 Auto-Effort 2560` → `Neutrino-2`、`7.25 秒`）が **`6/20 (30%)`** を達成し、クラウド `GLM-5.3-Flash`（`4/20`, `8.31 秒`）を +50% 上回りました。超軽量 `preset="lite"`（`SmolSwarm-9B×2` → `Neutrino-2`, 合計 10.5 GB）も `3/20` を記録。
+  - **`ARC-AGI-1`（抽象空間推論 20 問）**：`preset="verify"`（4 モデル並列＋Round-2 共有掲示板修復）が **`6/20 (30%)`**（ローカル従来比 2 倍、4 モデル和集合 `8/20 = 40%`）を達成。`SmolSwarm-9B (5.68 GB, Team@4)` 単体でも `4/20`（うち 2 問は 30B 勢が未達の新規突破）を記録。一方でクラウド勢（`Gemini-3-Flash 18/20`, `GLM-5.3-Flash 14/20`）が依然圧倒的という使い分けラインも明記しています。
 - **クラウド主要 8 モデルとの `HARD_10`（難問数学 5 ＋ Python 実行 5）対決**：
   - **`ForkMind Council (N=2)`** は `Qwen4-35B` 司令塔で **`10/10（平均 2.42 秒）`**、`Neutrino-2 (4.84 GB)` 司令塔で **`10/10（平均 4.07 秒）`**。
   - `GLM-5.3-Flash`（`10/10`, `5.27 秒`）・`DeepSeek-V4.1-Flash`（`10/10`, `9.14 秒`）・`Gemini-3-Flash`（`10/10`, `10.82 秒`）・`Gemini-4-Argon`（`10/10`, `19.79 秒`）と同点 100% を達成しつつ **1.3〜8.2 倍高速**で、`MiMo-V2.6-Flash` / `Kimi-K3.2-Flash` / `Nemotron-3.5-Super-VL`（各 `9/10`）や `Hunyuan-4-Flash`（`8/10`）には精度・速度の両面で勝利。

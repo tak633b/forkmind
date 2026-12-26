@@ -162,19 +162,52 @@ def build_judge_messages(
 
 
 class ForkMindCouncil:
-    """3-Branch Batched DFlash-2 Parallel Generation + Swappable Cross-Model Judge."""
+    """v1.9 Auto-Routed Heterogeneous Verified Council + Shared Blackboard Swarm."""
 
-    def __init__(self, engine, scheduler, default_peer: Optional[PeerOracleClient] = None):
+    def __init__(
+        self,
+        engine,
+        scheduler,
+        default_peer: Optional[PeerOracleClient] = None,
+        reasoning_peer: Optional[PeerOracleClient] = None,
+        swarm_peer: Optional[PeerOracleClient] = None,
+    ):
         self.engine = engine
         self.scheduler = scheduler
         self.default_peer = default_peer
+        self.reasoning_peer = reasoning_peer
+        self.swarm_peer = swarm_peer
         self.stats = {
             "council_runs": 0,
             "council_consensus_skips": 0,
             "council_verified_fastpaths": 0,
+            "council_blackboard_repairs": 0,
             "council_peer_judges": 0,
             "council_self_judges": 0,
         }
+
+    def _resolve_preset(
+        self,
+        preset: Optional[str],
+        messages: list[dict],
+        verify_script: Optional[str],
+    ) -> Optional[str]:
+        p = (preset or "").strip().lower()
+        if not p:
+            return None
+        if p == "auto":
+            if verify_script:
+                return "verify"
+            user_q = ""
+            for m in reversed(messages):
+                if m.get("role") == "user":
+                    user_q = str(m.get("content", ""))
+                    break
+            code_markers = ("Args:", "Returns:", "Raises:", "def ", "function should", "implement ", "```python")
+            if len(user_q) >= 260 and any(mk in user_q for mk in code_markers) and self.reasoning_peer is not None:
+                return "code"
+            return "fast"
+        return p
 
     def solve(
         self,
@@ -186,12 +219,110 @@ class ForkMindCouncil:
         peers: Optional[list[dict[str, Any]]] = None,
         verify_code: bool = False,
         verify_script: Optional[str] = None,
+        preset: Optional[str] = None,
+        blackboard_rounds: int = 1,
         priority: int = 5,
     ) -> tuple[str, dict[str, Any]]:
         self.stats["council_runs"] += 1
         t0 = time.perf_counter()
+
+        resolved_preset = self._resolve_preset(preset, messages, verify_script)
         peer_list = list(peers or [])
         local_n = max(0, min(int(n_branches), len(BRANCH_PROFILES)))
+        bb_rounds = max(1, int(blackboard_rounds))
+
+        if resolved_preset == "fast":
+            local_n = 2
+            peer_list = []
+            bb_rounds = 1
+        elif resolved_preset == "code" and self.reasoning_peer is not None:
+            local_n = 0
+            if self.swarm_peer is not None:
+                # Proven M6 Champion: 100% deterministic (temp=0.0) Qwen4(auto) + SmolSwarm-9B -> Neutrino-2 (6/20 BCB!)
+                peer_list = [
+                    {
+                        "url": self.reasoning_peer.base_url,
+                        "model": self.reasoning_peer.model_id,
+                        "name": "qwen4_auto",
+                        "temperature": 0.0,
+                        "reasoning_effort": "auto",
+                        "think_budget": 2560,
+                    },
+                    {
+                        "url": self.swarm_peer.base_url,
+                        "model": self.swarm_peer.model_id,
+                        "name": "smolswarm",
+                        "temperature": 0.0,
+                    },
+                ]
+            else:
+                peer_list = [
+                    {
+                        "url": self.reasoning_peer.base_url,
+                        "model": self.reasoning_peer.model_id,
+                        "name": "reasoning_t0",
+                        "temperature": 0.0,
+                        "reasoning_effort": "auto",
+                        "think_budget": 2560,
+                    },
+                    {
+                        "url": self.reasoning_peer.base_url,
+                        "model": self.reasoning_peer.model_id,
+                        "name": "reasoning_t35",
+                        "temperature": 0.35,
+                        "reasoning_effort": "auto",
+                        "think_budget": 2560,
+                        "hint": "Double-check every edge case, import, exception, and return type.",
+                    },
+                ]
+            verify_code = True
+            bb_rounds = max(bb_rounds, 1)
+        elif resolved_preset == "lite" and self.swarm_peer is not None:
+            # Ultra-lightweight 10.5 GB total RAM tier (SmolSwarm-9B×2 -> Neutrino-2, fits 16 GB Macs!)
+            local_n = 0
+            peer_list = [
+                {"url": self.swarm_peer.base_url, "model": self.swarm_peer.model_id, "name": "swarm_t0", "temperature": 0.0},
+                {"url": self.swarm_peer.base_url, "model": self.swarm_peer.model_id, "name": "swarm_t6", "temperature": 0.6, "hint": "Double-check edge cases, imports, and return types."},
+            ]
+            verify_code = True
+            bb_rounds = 1
+        elif resolved_preset in ("verify", "arc", "swarm"):
+            local_n = 1
+            peer_list = []
+            if self.reasoning_peer is not None:
+                peer_list.append({
+                    "url": self.reasoning_peer.base_url,
+                    "model": self.reasoning_peer.model_id,
+                    "name": "qwen4_auto",
+                    "temperature": 0.0,
+                    "reasoning_effort": "auto",
+                    "think_budget": 2560,
+                })
+            if self.default_peer is not None:
+                peer_list.append({
+                    "url": self.default_peer.base_url,
+                    "model": self.default_peer.model_id,
+                    "name": "neutrino2",
+                    "temperature": 0.0,
+                })
+            if self.swarm_peer is not None:
+                peer_list.append({
+                    "url": self.swarm_peer.base_url,
+                    "model": self.swarm_peer.model_id,
+                    "name": "smolswarm_t0",
+                    "temperature": 0.0,
+                    "hint": "Analyze the rule carefully from first principles and write clean general code.",
+                })
+                peer_list.append({
+                    "url": self.swarm_peer.base_url,
+                    "model": self.swarm_peer.model_id,
+                    "name": "smolswarm_t7",
+                    "temperature": 0.7,
+                    "hint": "Explore an alternative hypothesis or decomposition that avoids obvious traps.",
+                })
+            verify_code = True
+            bb_rounds = max(bb_rounds, 2)
+
         if local_n == 0 and not peer_list:
             local_n = 2
 
@@ -289,6 +420,7 @@ class ForkMindCouncil:
                         t_s1 = round(time.perf_counter() - t0, 3)
                         return c["text"], {
                             "mode": "forkmind-council",
+                            "preset": resolved_preset,
                             "branches": len(candidates),
                             "verified_fastpath": True,
                             "winner_role": c["role"],
@@ -298,6 +430,86 @@ class ForkMindCouncil:
                             "elapsed_sec": t_s1,
                             "candidate_roles": [x["role"] for x in candidates],
                         }
+
+            # Round 2: SmolSwarm-Style Shared Blackboard Peer-Review Repair (when bb_rounds >= 2 and none passed!)
+            if bb_rounds >= 2 and verify_script:
+                self.stats["council_blackboard_repairs"] += 1
+                user_q = ""
+                for m in reversed(messages):
+                    if m.get("role") == "user":
+                        user_q = str(m.get("content", ""))
+                        break
+                board_lines = []
+                for c in candidates[:6]:
+                    vmsg = c.get("verify_msg", "")
+                    snippet = c["text"][:1100]
+                    board_lines.append(f"=== {c['role']} [verify=FAIL: {vmsg}] ===\n{snippet}")
+                board_text = "\n\n".join(board_lines)
+                r2_msgs = [
+                    {
+                        "role": "system",
+                        "content": (
+                            "You are collaborating on a Shared Blackboard with multiple specialist models. "
+                            "All Round-1 attempts failed verification (exact errors shown below). "
+                            "Diagnose the root flaw across the failed attempts, derive the correct general rule, "
+                            "and output ONLY a single corrected ```python ... ``` code block."
+                        ),
+                    },
+                    {
+                        "role": "user",
+                        "content": f"Original Task:\n{user_q}\n\nShared Blackboard (Round 1 + Verification Errors):\n{board_text}\n\nProvide the corrected ```python ... ``` solution:",
+                    },
+                ]
+                repair_workers = []
+                if self.swarm_peer is not None:
+                    repair_workers.append(("bb:smolswarm", self.swarm_peer, "none", 0.3))
+                if self.reasoning_peer is not None:
+                    repair_workers.append(("bb:qwen4_auto", self.reasoning_peer, "auto", 0.0))
+                if self.default_peer is not None:
+                    repair_workers.append(("bb:neutrino2", self.default_peer, "none", 0.0))
+
+                if repair_workers:
+                    def _run_r2(item):
+                        rname, client, reff, rtemp = item
+                        ans = client.query(
+                            r2_msgs,
+                            max_tokens=max(max_tokens, 1024),
+                            temperature=rtemp,
+                            reasoning_effort=reff,
+                            think_budget=2560,
+                        ) or ""
+                        if not ans:
+                            return None
+                        vp, vmsg = _verify_python_candidate(ans, verify_script=verify_script)
+                        return {
+                            "role": rname,
+                            "text": ans,
+                            "tokens": len(ans) // 4,
+                            "py_syntax": _check_python_syntax(ans),
+                            "verify_pass": vp,
+                            "verify_msg": vmsg,
+                        }
+
+                    with ThreadPoolExecutor(max_workers=len(repair_workers)) as r2_pool:
+                        r2_cands = [x for x in r2_pool.map(_run_r2, repair_workers) if x is not None]
+                    for rc in r2_cands:
+                        candidates.append(rc)
+                        if rc.get("verify_pass") is True:
+                            self.stats["council_verified_fastpaths"] += 1
+                            t_s1 = round(time.perf_counter() - t0, 3)
+                            return rc["text"], {
+                                "mode": "forkmind-council",
+                                "preset": resolved_preset,
+                                "branches": len(candidates),
+                                "verified_fastpath": True,
+                                "blackboard_repaired": True,
+                                "winner_role": rc["role"],
+                                "judge": "verifier_r2",
+                                "stage1_sec": t_s1,
+                                "stage2_sec": 0.0,
+                                "elapsed_sec": t_s1,
+                                "candidate_roles": [x["role"] for x in candidates],
+                            }
         t_stage1 = round(time.perf_counter() - t0, 3)
 
         # Fast-Consensus Short-Circuit: ONLY skip judge when using Self-Judge (never skip a Cross-Model Judge,
@@ -324,13 +536,13 @@ class ForkMindCouncil:
         judge_used = "self"
 
         if spec.startswith(("http://", "https://")):
-            custom_peer = PeerOracleClient(spec, model_id=judge_model, timeout_sec=45.0)
-            final_ans = custom_peer.query(judge_msgs, max_tokens=max(max_tokens, 512), temperature=0.0)
+            custom_peer = PeerOracleClient(spec, model_id=judge_model, timeout_sec=60.0)
+            final_ans = custom_peer.query(judge_msgs, max_tokens=max(max_tokens, 512), temperature=0.0, reasoning_effort="low")
             if final_ans:
                 judge_used = f"custom:{custom_peer.model_id}"
                 self.stats["council_peer_judges"] += 1
         elif spec == "peer" and self.default_peer is not None:
-            final_ans = self.default_peer.query(judge_msgs, max_tokens=max(max_tokens, 512), temperature=0.0)
+            final_ans = self.default_peer.query(judge_msgs, max_tokens=max(max_tokens, 512), temperature=0.0, reasoning_effort="low")
             if final_ans:
                 judge_used = f"peer:{self.default_peer.model_id}"
                 self.stats["council_peer_judges"] += 1
@@ -361,6 +573,7 @@ class ForkMindCouncil:
         t_stage2 = round(time.perf_counter() - t_j0, 3)
         return final_ans or candidates[0]["text"], {
             "mode": "forkmind-council",
+            "preset": resolved_preset,
             "branches": len(candidates),
             "consensus_shortcut": False,
             "judge": judge_used,

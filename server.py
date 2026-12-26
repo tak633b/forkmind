@@ -107,6 +107,8 @@ class ForkMindState:
         peer_api_key: str = "",
         council_judge_url: Optional[str] = None,
         council_judge_model: Optional[str] = None,
+        swarm_url: Optional[str] = None,
+        swarm_model: Optional[str] = None,
         search_url: Optional[str] = None,
         cache_dir: Optional[str] = None,
         kv_bits: Optional[int] = None,
@@ -135,11 +137,22 @@ class ForkMindState:
         self.vision = ForkMindVision(model_dir=model_dir, profile=self.profile)
         self.scheduler = ContinuousBatchScheduler(self.engine, max_batch_size=max_batch_size)
         self.council_judge = (
-            PeerOracleClient(council_judge_url, model_id=council_judge_model, timeout_sec=45.0)
+            PeerOracleClient(council_judge_url, model_id=council_judge_model, timeout_sec=60.0)
             if council_judge_url
             else self.peer
         )
-        self.council = ForkMindCouncil(self.engine, self.scheduler, default_peer=self.council_judge)
+        self.swarm_peer = (
+            PeerOracleClient(swarm_url, model_id=swarm_model, timeout_sec=90.0)
+            if swarm_url
+            else None
+        )
+        self.council = ForkMindCouncil(
+            self.engine,
+            self.scheduler,
+            default_peer=self.council_judge,
+            reasoning_peer=self.peer,
+            swarm_peer=self.swarm_peer,
+        )
 
     def add_knowledge_dir(self, folder: str) -> int:
         new_docs = load_knowledge_dir(folder)
@@ -464,6 +477,8 @@ def make_handler(state: ForkMindState):
                 peers = body.get("peers")
                 verify_code = bool(body.get("verify_code", False))
                 verify_script = body.get("verify_script")
+                preset = body.get("preset")
+                blackboard_rounds = int(body.get("blackboard_rounds", 1))
                 text, c_meta = state.council.solve(
                     messages=messages,
                     max_tokens=max_tokens,
@@ -473,6 +488,8 @@ def make_handler(state: ForkMindState):
                     peers=peers,
                     verify_code=verify_code,
                     verify_script=verify_script,
+                    preset=preset,
+                    blackboard_rounds=blackboard_rounds,
                     priority=priority,
                 )
                 comp_tokens = len(state.engine.tok.encode(text, add_special_tokens=False))
@@ -834,6 +851,8 @@ def main() -> None:
     ap.add_argument("--peer-api-key", default="")
     ap.add_argument("--council-judge-url", default=None, help="Optional dedicated Judge URL for forkmind-council (defaults to --peer-url)")
     ap.add_argument("--council-judge-model", default=None, help="Optional dedicated Judge model ID for forkmind-council")
+    ap.add_argument("--swarm-url", default=None, help="Optional collaborative swarm peer URL (e.g. SmolSwarm-9B on llama-server --parallel 4)")
+    ap.add_argument("--swarm-model", default=None, help="Optional swarm peer model ID")
     ap.add_argument("--search-url", default=None, help="Optional local SearXNG URL for Tier-1.5 live web search rescue")
     ap.add_argument("--cache-dir", default=None, help="Optional SSD directory for persistent Prefix KV Cache across restarts")
     ap.add_argument("--kv-bits", type=int, default=None, choices=[4, 8], help="Optional KV cache quantization bits (4 or 8)")
@@ -871,6 +890,7 @@ def main() -> None:
         draft_model_dir=draft_dir, engram_adapter_path=engram_path,
         peer_url=args.peer_url, peer_model=args.peer_model, peer_api_key=args.peer_api_key,
         council_judge_url=args.council_judge_url, council_judge_model=args.council_judge_model,
+        swarm_url=args.swarm_url, swarm_model=args.swarm_model,
         search_url=args.search_url, cache_dir=args.cache_dir, kv_bits=args.kv_bits,
         embed_model=args.embed_model,
         served_model_name=args.served_model_name, max_batch_size=args.max_batch_size,

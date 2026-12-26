@@ -70,38 +70,75 @@ class PeerOracleClient:
             pass
         return "default"
 
+    @staticmethod
+    def _clean_peer_text(content: str) -> Optional[str]:
+        content = (content or "").strip()
+        if not content:
+            return None
+        content = re.sub(r"<think>.*?</think>", "", content, flags=re.S).strip()
+        if "to=user" in content:
+            content = content.split("to=user", 1)[1]
+        content = re.sub(r"^(?:to=\w+\s*|<\|[^|]+\|>\s*)+", "", content).strip()
+        return content or None
+
+    def _post_chat(self, payload: dict) -> dict:
+        req = urllib.request.Request(
+            f"{self.base_url}/chat/completions",
+            data=json.dumps(payload).encode("utf-8"),
+            headers=self._headers(),
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=self.timeout_sec) as r:
+            return json.loads(r.read().decode("utf-8"))
+
     def query(
         self,
         messages: list[dict],
         max_tokens: int = 384,
         temperature: float = 0.0,
         reasoning_effort: str = "none",
+        think_budget: int = 2560,
     ) -> Optional[str]:
+        eff = (reasoning_effort or "none").strip().lower()
+        req_effort = "high" if eff == "auto" else eff
+        first_max = max(int(max_tokens), int(think_budget)) if req_effort == "high" else max(int(max_tokens), 512)
         payload = {
             "model": self.model_id,
             "messages": messages,
-            "max_tokens": max(int(max_tokens), 512),
+            "max_tokens": first_max,
             "temperature": float(temperature),
-            "reasoning_effort": reasoning_effort,
+            "reasoning_effort": req_effort,
         }
         try:
-            req = urllib.request.Request(
-                f"{self.base_url}/chat/completions",
-                data=json.dumps(payload).encode("utf-8"),
-                headers=self._headers(),
-                method="POST",
-            )
-            with urllib.request.urlopen(req, timeout=self.timeout_sec) as r:
-                obj = json.loads(r.read().decode("utf-8"))
+            obj = self._post_chat(payload)
             msg = obj["choices"][0]["message"]
-            content = (msg.get("content") or "").strip()
-            if not content:
-                return None
-            content = re.sub(r"<think>.*?</think>", "", content, flags=re.S).strip()
-            if "to=user" in content:
-                content = content.split("to=user", 1)[1]
-            content = re.sub(r"^(?:to=\w+\s*|<\|[^|]+\|>\s*)+", "", content).strip()
-            return content or None
+            cleaned = self._clean_peer_text(msg.get("content") or "")
+            if cleaned:
+                return cleaned
+            # Think-Budget Capping Rescue: if reasoning_effort="high"/"auto" exhausted max_tokens inside <think>,
+            # feed the reasoning tail into a fast low-effort finalization pass so output is NEVER empty!
+            reasoning = (msg.get("reasoning_content") or "").strip()
+            if reasoning:
+                tail = reasoning[-3500:]
+                followup = list(messages) + [
+                    {"role": "assistant", "content": f"Working analysis:\n{tail}"},
+                    {
+                        "role": "user",
+                        "content": (
+                            "Finalize now without further deliberation. Based on your analysis above, "
+                            "output ONLY the final answer (or a single self-contained ```python ... ``` code block if code was requested)."
+                        ),
+                    },
+                ]
+                obj2 = self._post_chat({
+                    "model": self.model_id,
+                    "messages": followup,
+                    "max_tokens": max(int(max_tokens), 768),
+                    "temperature": 0.0,
+                    "reasoning_effort": "low",
+                })
+                return self._clean_peer_text(obj2["choices"][0]["message"].get("content") or "")
+            return None
         except Exception:
             return None
 

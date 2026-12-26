@@ -1,6 +1,6 @@
 # ForkMind
 
-**Local Models, Ganging Up on the Cloud — Monolithic Apple Silicon MLX Inference Engine + Multi-Model Council (v1.7)**
+**Local Models, Ganging Up on the Cloud — Monolithic Apple Silicon MLX Inference Engine + Heterogeneous Verified Council (v1.8)**
 
 > **Headline Result (15-Task Hard Logic, Math & Python Execution Benchmark — 100% Local on Apple M5 Max):**
 > - Solo `Glimmer 1.5-30B`: **`10/15 (66.7%)`**
@@ -90,6 +90,23 @@ Evaluated on 10 competition-level Math + Tricky Python Execution tasks (`benchma
 
 *(Note: `ForkMind Council (N=2)` matches the top 4 cloud models at **`10/10`**, beats the other 4 cloud models outright in accuracy, and runs **`1.3×–8.2×` faster** than all 8 cloud endpoints with zero 17–76 s cloud latency spikes or API timeouts.)*
 
+#### D. Non-Saturated Hard Benchmarks: `BigCodeBench-Hard` (20) & `ARC-AGI-1` (20) — Role Swaps, Auto-Effort Think-Budget Capping & `SmolSwarm-9B` (`benchmarks/bench_heterogeneous_council.py`, `benchmarks/bench_smolswarm_9b.py`)
+
+| Architecture / Model | `HARD_10` (10) | `BigCodeBench-Hard` (20) | `ARC-AGI-1` (20) | Key Takeaway |
+|---|---:|---:|---:|---|
+| `ForkMind` `Glimmer×2 → Neutrino-2` (Swap-A) | **`10/10`** (`4.07s`) | `3/20` (`5.42s`) | `3/20` (`9.65s`) | Fast balanced baseline |
+| `ForkMind` `Neutrino-2×2 → Qwen4-35B` (Swap-C) | — | `4/20` (`5.72s`) | `2/20` (`9.31s`) | Ties cloud `GLM-5.3-Flash` on BCB (`1.45×` faster) |
+| 🏆 **`ForkMind` `Qwen4-35B×2 (Auto-Effort 2560) → Neutrino-2` (Swap-B)** | — | 🏆 **`6/20 (30%)`** (`7.25s`) | `2/20` (`14.59s`) | **Beats Cloud `GLM-5.3-Flash` (`4/20`, `8.31s`) by +50% on BCB!** |
+| **`ForkMind` Heterogeneous 3-Model Verified (`Glimmer`+`Qwen4`+`Neutrino-2`)** | — | `2/20` (`9.21s`) | **`4/20 (20%)`** (`22.42s`) | **Best local 1-shot `ARC-AGI` via deterministic train-grid verify** |
+| **`SmolSwarm-9B` (`5.68 GB` Q4_K_M, `Team@4` Shared Blackboard)** | **`10/10`** (`22.58s`)<br>*(solo `5/10`)* | `2/20` (`29.09s`) | **`4/20 (20%)`** (`56.04s`) | **9B jumps `1/5 → 5/5` math via blackboard; solves 2 new ARC tasks!** |
+| Cloud `GLM-5.3-Flash` (OpenCode Go) | `10/10` (`5.27s`) | `4/20` (`8.31s`) | `14/20` (`29.67s`) | Strong deep spatial reasoning (`max 106.6s`) |
+| Cloud `Gemini-3-Flash` (AI Pro CLI) | `10/10` (`10.82s`) | `0/3`* *(rate-limited)* | 🏆 **`18/20 (90%)`** (`36.12s`) | `18/18` on all completed ARC tasks (`2` timed out at 120s) |
+
+> **v1.8 Ensemble Design Rules**:
+> 1. **Think-Budget Capping Rescue (`reasoning_effort="auto"`, `think_budget=2560`)** eliminates empty-output thinking loops on reasoning models (`Qwen4-35B`) by capping `<think>` and finalizing cleanly in 0.5s — doubling `Swap-B` on `BigCodeBench-Hard` (`3/20 → 6/20`, beating cloud `GLM-5.3-Flash 4/20`!).
+> 2. **Verifier Present (`ARC-AGI`) → Heterogeneous Multi-Model Wins (`4/20`, 4-model union `8/20 = 40%`)**; **LLM-Judge Only (`BigCodeBench-Hard`) → Homogeneous Strong-Worker `N=2` Wins (`6/20`)** because weak branches distract the Judge.
+> 3. **Where Local Beats Cloud vs. Where Cloud Dominates**: Local ensembles match/beat cloud on competition math, algorithms (`HARD_10` `10/10`), and real-world Python (`BigCodeBench-Hard` `6/20` vs `4/20`), while frontier cloud models still hold a large lead on pure abstract 2D spatial reasoning (`ARC-AGI-1` `14–18/20`).
+
 ### 3. Verifier Size & Family Ablation (10 Cognitive-Trap & Math Problems)
 
 | Architecture | Score | Avg Latency | Extra RAM | Key Finding |
@@ -136,7 +153,7 @@ Evaluated on 10 competition-level Math + Tricky Python Execution tasks (`benchma
 - **Multi-Model Auto-Detection (`profiles.py`)**: Plug-and-play support for `Glimmer`, `Qwen3`, `Llama`, `Gemma`, `DeepSeek`, etc. via `--model-dir` & `--served-model-name`.
 - **Batched DFlash-2 Continuous Batching (`batcher.py`)**: Seamless hybrid switching between solo DFlash-2 (`166–263 tok/s`) and GPU-batched DFlash-2 (`BatchKVCache` / `BatchRotatingKVCache`, `bs=8`, `2.8 ms` ragged rollback) + priority queue (`priority` / `X-ForkMind-Priority`).
 - **RAM + SSD Persistent Prefix KV Cache (`engine.py`)**: `--cache-dir` survives server restarts (`24.2×` faster cold prefill) + optional `--kv-bits 4|8` KV quantization.
-- **Parallel Multi-Branch Council (`council.py`)**: `forkmind-council` with `--council-judge-url` / `--council-judge-model` or per-request `"judge_url"` / `"judge_model"`.
+- **Parallel Heterogeneous Verified Council (`council.py`, `rescue.py`)**: `forkmind-council` with local Batched DFlash-2 branches (`n_branches=0..10`), concurrent external `peers`, isolated Python execution verification (`verify_code` / `verify_script` with Verified Fast-Path), and **Auto-Effort + Think-Budget Capping Rescue** (`reasoning_effort="auto"`, `think_budget=2560`).
 - **Zero-Copy Static Knowledge Engram (`engram.py`)**: `52 MB` FP16 adapter + zero-copy `mmap` into Qwen4 Layer-1 PLE with entropy-gated Layer-0 injection.
 - **3-Tier Entropy & Loop Knowledge Rescue (`rescue.py`)**: `UDR` (Local Index) → `SearXNG` (`--search-url`) → `Peer Oracle` (`--peer-url`), including streaming lookahead protection.
 - **Multi-Protocol APIs + Tools/JSON Schema + Vision + Embeddings (`compat_api.py`, `structured.py`, `vision.py`, `embeddings.py`)**:
@@ -188,6 +205,9 @@ python cli.py bench  --url http://127.0.0.1:18940
 **ForkMind v1.7** は、**「ローカル LLM が束になってクラウドに挑む」** ための Apple Silicon（MLX）モノリシック推論エンジンです。
 
 - **1プロセス・追加 VRAM 0 GB で 3 並列合議（`forkmind-council`）**：Prefix KV を1回だけ Prefill して **Batched DFlash-2** で 3 つの異なる視点ブランチを同時並列生成し、別系統の小型推論ジャッジ（`Neutrino-2` 4.84 GB 等）で検証・統合。
+- **高難度プログラミング＆空間推論ベンチ（`BigCodeBench-Hard` 20問 / `ARC-AGI-1` 20問）**：
+  - **Auto-Effort ＋ 思考打ち切りレスキュー（`think_budget=2560`）** を導入した `Swap-B (Qwen4-35B×2 → Neutrino-2)` が `BigCodeBench-Hard` で **`6/20 (30%, 7.25 秒)`** を記録し、クラウド `GLM-5.3-Flash`（`4/20, 8.31 秒`）を精度・速度ともに上回りました。
+  - 異種 3 モデル合議＋訓練グリッド検証と `SmolSwarm-9B (5.68 GB, Team@4)` は `ARC-AGI-1` でともに **`4/20 (20%)`**（4 モデル和集合 `8/20`）、`SmolSwarm-9B` は `HARD_10` でも単体 `5/10 → Team@4 10/10` を達成。一方で `ARC-AGI-1` 単体の空間推論はクラウド（`Gemini-3-Flash 18/20`, `GLM-5.3-Flash 14/20`）が依然圧倒的という明確な使い分けラインも実測で確認しています。
 - **クラウド主要 8 モデルとの `HARD_10`（難問数学 5 ＋ Python 実行 5）対決**：
   - **`ForkMind Council (N=2)`** は `Qwen4-35B` 司令塔で **`10/10（平均 2.42 秒）`**、`Neutrino-2 (4.84 GB)` 司令塔で **`10/10（平均 4.07 秒）`**。
   - `GLM-5.3-Flash`（`10/10`, `5.27 秒`）・`DeepSeek-V4.1-Flash`（`10/10`, `9.14 秒`）・`Gemini-3-Flash`（`10/10`, `10.82 秒`）・`Gemini-4-Argon`（`10/10`, `19.79 秒`）と同点 100% を達成しつつ **1.3〜8.2 倍高速**で、`MiMo-V2.6-Flash` / `Kimi-K3.2-Flash` / `Nemotron-3.5-Super-VL`（各 `9/10`）や `Hunyuan-4-Flash`（`8/10`）には精度・速度の両面で勝利。

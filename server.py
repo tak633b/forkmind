@@ -461,12 +461,18 @@ def make_handler(state: ForkMindState):
                 judge_spec = str(body.get("judge_url") or body.get("judge") or "peer")
                 judge_model = body.get("judge_model")
                 n_branches = int(body.get("n_branches", 3))
+                peers = body.get("peers")
+                verify_code = bool(body.get("verify_code", False))
+                verify_script = body.get("verify_script")
                 text, c_meta = state.council.solve(
                     messages=messages,
                     max_tokens=max_tokens,
                     n_branches=n_branches,
                     judge_spec=judge_spec,
                     judge_model=judge_model,
+                    peers=peers,
+                    verify_code=verify_code,
+                    verify_script=verify_script,
                     priority=priority,
                 )
                 comp_tokens = len(state.engine.tok.encode(text, add_special_tokens=False))

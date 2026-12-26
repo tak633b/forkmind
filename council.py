@@ -1,13 +1,21 @@
 #!/usr/bin/env python3
-"""ForkMind v1.7 Parallel Council (`forkmind-council`):
-  Stage 1: GPU-parallel 3-branch generation via Batched DFlash-2 (0 GB extra VRAM!)
+"""ForkMind v1.8 Heterogeneous Verified Council (`forkmind-council`):
+  Stage 1: GPU-parallel local branches (Batched DFlash-2) + concurrent external peer workers
+           (supports role-swapping `n_branches=0` + `peers=[...]` and 3-model heterogeneous councils!)
+  Stage 1.5: Optional isolated Python execution verification (`verify_code` / `verify_script`)
+             with verified fast-path short-circuit on 100% pass.
   Stage 2: Fast-consensus short-circuit OR swappable Cross-Model Judge
            (`self` | default `--peer-url` | per-request `judge_url` / `judge_model`)
 """
 from __future__ import annotations
 
 import ast
+from concurrent.futures import ThreadPoolExecutor
+import os
 import re
+import subprocess
+import sys
+import tempfile
 import time
 from typing import Any, Optional
 
@@ -33,15 +41,61 @@ def _normalize_short(text: str) -> str:
     return s.lower()
 
 
+def _extract_python_block(text: str) -> Optional[str]:
+    blocks = re.findall(r"```(?:python|py)?\s*\n(.*?)```", text or "", flags=re.DOTALL | re.IGNORECASE)
+    if blocks:
+        return blocks[-1].strip()
+    return None
+
+
 def _check_python_syntax(text: str) -> Optional[bool]:
-    m = re.search(r"```python\s*(.*?)```", text, flags=re.S)
-    if not m:
+    code = _extract_python_block(text)
+    if not code:
         return None
     try:
-        ast.parse(m.group(1))
+        ast.parse(code)
         return True
     except SyntaxError:
         return False
+
+
+def _verify_python_candidate(
+    text: str,
+    verify_script: Optional[str] = None,
+    timeout_sec: float = 4.0,
+) -> tuple[Optional[bool], str]:
+    """Run candidate Python code in an isolated subprocess.
+    - If `verify_script` is provided, appends it after candidate code; exit 0 => PASS.
+    - Otherwise performs import + top-level definition execution check (catches Syntax/Import/Name errors).
+    """
+    code = _extract_python_block(text)
+    if not code:
+        return False, "no python code block"
+    try:
+        ast.parse(code)
+    except SyntaxError as e:
+        return False, f"SyntaxError: {e.msg}"
+
+    full = code + ("\n\n" + verify_script if verify_script else "\n")
+    with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as tf:
+        tf.write(full)
+        path = tf.name
+    try:
+        p = subprocess.run([sys.executable, path], capture_output=True, text=True, timeout=timeout_sec)
+        if p.returncode == 0:
+            out_tail = (p.stdout or "").strip().splitlines()
+            return True, (out_tail[-1][:80] if out_tail else "OK")
+        err_lines = (p.stderr or p.stdout or "").strip().splitlines()
+        return False, (err_lines[-1][:100] if err_lines else f"exit {p.returncode}")
+    except subprocess.TimeoutExpired:
+        return False, "TimeoutError"
+    except Exception as e:
+        return False, str(e)[:80]
+    finally:
+        try:
+            os.unlink(path)
+        except Exception:
+            pass
 
 
 def build_judge_messages(
@@ -61,22 +115,31 @@ def build_judge_messages(
     for c in candidates:
         key = _normalize_short(c["text"])[:200]
         if key not in grouped:
-            grouped[key] = {"count": 1, "roles": [c["role"]], "text": c["text"], "py_syntax": c.get("py_syntax")}
+            grouped[key] = {
+                "count": 1,
+                "roles": [c["role"]],
+                "text": c["text"],
+                "py_syntax": c.get("py_syntax"),
+                "verify_pass": c.get("verify_pass"),
+                "verify_msg": c.get("verify_msg", ""),
+            }
             order.append(key)
         else:
             grouped[key]["count"] += 1
             grouped[key]["roles"].append(c["role"])
 
-    order.sort(key=lambda k: -grouped[k]["count"])
+    order.sort(key=lambda k: (-(1 if grouped[k].get("verify_pass") else 0), -grouped[k]["count"]))
     total_n = len(candidates)
     dossier_lines = []
     for idx, k in enumerate(order[:8], 1):
         g = grouped[k]
         syn = g["py_syntax"]
         syn_tag = "" if syn is None else f" [python_syntax={'OK' if syn else 'ERROR'}]"
-        body = g["text"] if len(g["text"]) <= 900 else g["text"][:900] + "\n...[truncated]"
+        vp = g.get("verify_pass")
+        ver_tag = "" if vp is None else f" [exec_verify={'PASS' if vp else 'FAIL'}: {g.get('verify_msg', '')[:60]}]"
+        body = g["text"] if len(g["text"]) <= 2400 else g["text"][:2400] + "\n...[truncated]"
         dossier_lines.append(
-            f"--- Option {idx} ({g['count']}/{total_n} branches: {', '.join(g['roles'][:3])}){syn_tag} ---\n{body}"
+            f"--- Option {idx} ({g['count']}/{total_n} branches: {', '.join(g['roles'][:3])}){syn_tag}{ver_tag} ---\n{body}"
         )
     dossier = "\n\n".join(dossier_lines)
 
@@ -108,6 +171,7 @@ class ForkMindCouncil:
         self.stats = {
             "council_runs": 0,
             "council_consensus_skips": 0,
+            "council_verified_fastpaths": 0,
             "council_peer_judges": 0,
             "council_self_judges": 0,
         }
@@ -119,15 +183,21 @@ class ForkMindCouncil:
         n_branches: int = 3,
         judge_spec: str = "peer",
         judge_model: Optional[str] = None,
+        peers: Optional[list[dict[str, Any]]] = None,
+        verify_code: bool = False,
+        verify_script: Optional[str] = None,
         priority: int = 5,
     ) -> tuple[str, dict[str, Any]]:
         self.stats["council_runs"] += 1
         t0 = time.perf_counter()
+        peer_list = list(peers or [])
+        local_n = max(0, min(int(n_branches), len(BRANCH_PROFILES)))
+        if local_n == 0 and not peer_list:
+            local_n = 2
 
-        # Stage 1: Submit N diverse branches SIMULTANEOUSLY -> GPU Batched DFlash-2!
-        profiles = BRANCH_PROFILES[: max(2, min(int(n_branches), len(BRANCH_PROFILES)))]
+        # Stage 1: Launch local GPU branches (Batched DFlash-2) + external peer workers CONCURRENTLY!
         branch_queues = []
-        for role_name, temp, hint in profiles:
+        for role_name, temp, hint in BRANCH_PROFILES[:local_n]:
             b_msgs = list(messages)
             if b_msgs and b_msgs[0].get("role") == "system":
                 b_msgs[0] = {"role": "system", "content": b_msgs[0]["content"] + "\n" + hint}
@@ -137,13 +207,43 @@ class ForkMindCouncil:
             oq, _ = self.scheduler.submit_decode(
                 token_ids=ids,
                 system_boundary=sb,
-                max_tokens=min(max_tokens, 512),
+                max_tokens=min(max_tokens, 1024),
                 temperature=temp,
                 top_p=0.95,
                 priority=priority,
                 engram_mode="entropy",
             )
-            branch_queues.append((role_name, oq))
+            branch_queues.append((f"local:{role_name}", oq))
+
+        def _run_peer_worker(idx: int, pspec: dict[str, Any]) -> dict[str, Any]:
+            url = str(pspec.get("url", "")).strip()
+            mid = pspec.get("model")
+            pname = str(pspec.get("name") or mid or f"peer{idx+1}")
+            ptemp = float(pspec.get("temperature", 0.0))
+            peff = str(pspec.get("reasoning_effort", "none"))
+            pbudget = int(pspec.get("think_budget", 2560))
+            pmax = int(pspec.get("max_tokens", min(max_tokens, 1024)))
+            p_msgs = list(messages)
+            phint = pspec.get("hint")
+            if phint:
+                if p_msgs and p_msgs[0].get("role") == "system":
+                    p_msgs[0] = {"role": "system", "content": p_msgs[0]["content"] + "\n" + str(phint)}
+                else:
+                    p_msgs.insert(0, {"role": "system", "content": str(phint)})
+            client = PeerOracleClient(url, model_id=mid, timeout_sec=90.0)
+            ans = client.query(p_msgs, max_tokens=pmax, temperature=ptemp, reasoning_effort=peff, think_budget=pbudget) or ""
+            return {
+                "role": f"peer:{pname}",
+                "text": ans,
+                "tokens": len(ans) // 4,
+                "py_syntax": _check_python_syntax(ans),
+            }
+
+        peer_futures = []
+        pool = ThreadPoolExecutor(max_workers=max(1, len(peer_list))) if peer_list else None
+        if pool is not None:
+            for idx, pspec in enumerate(peer_list):
+                peer_futures.append(pool.submit(_run_peer_worker, idx, pspec))
 
         candidates: list[dict[str, Any]] = []
         for role_name, oq in branch_queues:
@@ -162,6 +262,42 @@ class ForkMindCouncil:
                 "tokens": len(toks),
                 "py_syntax": _check_python_syntax(ans),
             })
+
+        if pool is not None:
+            for fut in peer_futures:
+                try:
+                    cand = fut.result(timeout=70.0)
+                    if cand["text"]:
+                        candidates.append(cand)
+                except Exception:
+                    pass
+            pool.shutdown(wait=False)
+
+        if not candidates:
+            return "", {"mode": "forkmind-council", "error": "no candidates generated"}
+
+        # Stage 1.5: Optional isolated Python execution verification (with verified fast-path!)
+        if verify_code or verify_script:
+            for c in candidates:
+                vp, vmsg = _verify_python_candidate(c["text"], verify_script=verify_script)
+                c["verify_pass"] = vp
+                c["verify_msg"] = vmsg
+            if verify_script:
+                for c in candidates:
+                    if c.get("verify_pass") is True:
+                        self.stats["council_verified_fastpaths"] += 1
+                        t_s1 = round(time.perf_counter() - t0, 3)
+                        return c["text"], {
+                            "mode": "forkmind-council",
+                            "branches": len(candidates),
+                            "verified_fastpath": True,
+                            "winner_role": c["role"],
+                            "judge": "verifier",
+                            "stage1_sec": t_s1,
+                            "stage2_sec": 0.0,
+                            "elapsed_sec": t_s1,
+                            "candidate_roles": [x["role"] for x in candidates],
+                        }
         t_stage1 = round(time.perf_counter() - t0, 3)
 
         # Fast-Consensus Short-Circuit: ONLY skip judge when using Self-Judge (never skip a Cross-Model Judge,

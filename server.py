@@ -35,6 +35,7 @@ from dashboard import DASHBOARD_HTML
 from embeddings import ForkMindEmbedder
 from engine import DEFAULT_DRAFT_DIR, DEFAULT_ENGRAM_ADAPTER, ForkMindEngine, GLIMMER_DIR, GLIMMER_LORA
 from harness import ForkMindHarness
+from memory_sleep import MemTSleepManager
 from profiles import clean_model_output, format_chat_with_boundary
 from rescue import KnowledgeRescue, PeerOracleClient, SearXNGClient
 from structured import extract_and_validate_json, parse_tool_calls, prepare_messages_for_tools_and_schema
@@ -111,6 +112,7 @@ class ForkMindState:
         swarm_model: Optional[str] = None,
         search_url: Optional[str] = None,
         cache_dir: Optional[str] = None,
+        memory_dir: Optional[str] = None,
         kv_bits: Optional[int] = None,
         embed_model: Optional[str] = None,
         served_model_name: Optional[str] = None,
@@ -153,6 +155,15 @@ class ForkMindState:
             reasoning_peer=self.peer,
             swarm_peer=self.swarm_peer,
         )
+        mem_path = memory_dir or str(Path(__file__).resolve().parent / "memory_store")
+        # Prefer MemT-trained Qwen4 (self.peer) or Judge for Sleep consolidation
+        self.memory = MemTSleepManager(
+            mem_path,
+            sleep_peer=self.peer or self.council_judge,
+            on_consolidate=lambda _cards: self.add_knowledge_dir(str(Path(mem_path) / "udr_cards")),
+        )
+        if (Path(mem_path) / "udr_cards").is_dir():
+            self.add_knowledge_dir(str(Path(mem_path) / "udr_cards"))
 
     def add_knowledge_dir(self, folder: str) -> int:
         new_docs = load_knowledge_dir(folder)
@@ -215,7 +226,7 @@ def make_handler(state: ForkMindState):
             if self.path == "/health":
                 self._send_json(200, {
                     "status": "ok",
-                    "engine": "ForkMind-v1.7",
+                    "engine": "ForkMind-v2.0",
                     "served_model": primary_id,
                     "model_family": state.profile.family,
                     "model_type": state.profile.model_type,
@@ -225,6 +236,7 @@ def make_handler(state: ForkMindState):
                     "engram_mode": state.engine.engram.mode if state.engine.engram else "off",
                     "peer_oracle": state.peer.model_id if state.peer else None,
                     "council_judge": state.council_judge.model_id if state.council_judge else "self",
+                    "swarm_peer": state.swarm_peer.model_id if state.swarm_peer else None,
                     "search_url": state.search_client.base_url if state.search_client else None,
                     "cache_dir": str(state.engine.cache_dir) if state.engine.cache_dir else None,
                     "kv_bits": state.engine.kv_bits,
@@ -233,6 +245,7 @@ def make_handler(state: ForkMindState):
                     "embed_stats": state.embedder.stats,
                     "vision_stats": state.vision.stats,
                     "council_stats": state.council.stats,
+                    "memory_stats": state.memory.stats,
                     "active_batch_size": state.scheduler.active_batch_size,
                     "queue_depth": state.scheduler.queue_depth,
                     "batch_stats": state.scheduler.stats,
@@ -242,11 +255,13 @@ def make_handler(state: ForkMindState):
                     "engram_stats": state.engine.engram.stats if state.engine.engram else {},
                     "rescue_stats": state.rescue.stats,
                 })
+            elif self.path == "/v1/memory/stats":
+                self._send_json(200, {"stats": state.memory.stats, "cards": state.memory.cards[-30:]})
             elif self.path == "/v1/models":
                 self._send_json(200, {"object": "list", "data": MODELS})
             elif self.path == "/v1/stats":
                 self._send_json(200, {
-                    "engine": "ForkMind-v1.7",
+                    "engine": "ForkMind-v2.0",
                     "served_model": primary_id,
                     "model_family": state.profile.family,
                     "dflash_enabled": state.engine.draft is not None,
@@ -275,6 +290,25 @@ def make_handler(state: ForkMindState):
             if self.path == "/v1/knowledge/index":
                 n = state.add_knowledge_dir(body.get("folder", ""))
                 self._send_json(200, {"indexed_chunks": n, "total_docs": state.index.N})
+                return
+
+            if self.path == "/v1/memory/add":
+                res = state.memory.add_episode(
+                    text=str(body.get("text", "")),
+                    role=str(body.get("role", "user")),
+                    tags=body.get("tags"),
+                )
+                self._send_json(200, res)
+                return
+
+            if self.path == "/v1/memory/search":
+                hits = state.memory.recall(str(body.get("query", "")), top_k=int(body.get("top_k", 4)))
+                self._send_json(200, {"hits": hits, "stats": state.memory.stats})
+                return
+
+            if self.path == "/v1/memory/sleep":
+                res = state.memory.run_sleep(force=bool(body.get("force", False)))
+                self._send_json(200, res)
                 return
 
             if self.path == "/v1/embeddings":
@@ -434,6 +468,14 @@ def make_handler(state: ForkMindState):
             messages = prepare_messages_for_tools_and_schema(
                 raw_messages, tools=tools, tool_choice=tool_choice, response_format=response_format
             )
+            if bool(body.get("use_memory", False)):
+                last_u = next((str(m.get("content", "")) for m in reversed(messages) if m.get("role") == "user"), "")
+                mem_ctx = state.memory.format_memory_context(last_u, top_k=int(body.get("memory_top_k", 4)))
+                if mem_ctx:
+                    if messages and messages[0].get("role") == "system":
+                        messages[0] = {"role": "system", "content": messages[0]["content"] + "\n\n" + mem_ctx}
+                    else:
+                        messages.insert(0, {"role": "system", "content": mem_ctx})
             max_tokens = int(body.get("max_tokens", 1024))
             temperature = float(body.get("temperature", 0.0))
             top_p = float(body.get("top_p", 0.95))
@@ -855,6 +897,7 @@ def main() -> None:
     ap.add_argument("--swarm-model", default=None, help="Optional swarm peer model ID")
     ap.add_argument("--search-url", default=None, help="Optional local SearXNG URL for Tier-1.5 live web search rescue")
     ap.add_argument("--cache-dir", default=None, help="Optional SSD directory for persistent Prefix KV Cache across restarts")
+    ap.add_argument("--memory-dir", default=None, help="Directory for persistent MemT episodic memory & Sleep consolidated cards")
     ap.add_argument("--kv-bits", type=int, default=None, choices=[4, 8], help="Optional KV cache quantization bits (4 or 8)")
     ap.add_argument("--embed-model", default=None, help="Optional local embedding model path for /v1/embeddings")
     ap.add_argument("--max-batch-size", type=int, default=12, help="Max concurrent GPU batch size (Continuous Batching)")
@@ -891,7 +934,7 @@ def main() -> None:
         peer_url=args.peer_url, peer_model=args.peer_model, peer_api_key=args.peer_api_key,
         council_judge_url=args.council_judge_url, council_judge_model=args.council_judge_model,
         swarm_url=args.swarm_url, swarm_model=args.swarm_model,
-        search_url=args.search_url, cache_dir=args.cache_dir, kv_bits=args.kv_bits,
+        search_url=args.search_url, cache_dir=args.cache_dir, memory_dir=args.memory_dir, kv_bits=args.kv_bits,
         embed_model=args.embed_model,
         served_model_name=args.served_model_name, max_batch_size=args.max_batch_size,
     )

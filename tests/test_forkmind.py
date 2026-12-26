@@ -173,3 +173,31 @@ def test_council_judge_prompt_and_syntax():
     )
     assert msgs[0]["role"] == "system"
     assert "Option 1" in msgs[1]["content"] and "3/3 branches" in msgs[1]["content"]
+
+
+def test_memt_sleep_roundtrip():
+    import tempfile
+    from memory_sleep import MemTSleepManager
+
+    with tempfile.TemporaryDirectory() as td:
+        mgr = MemTSleepManager(td)
+        mgr.add_episode("The primary server runs on port 18940 with DFlash-2 enabled.", tags=["infra"])
+        mgr.add_episode("The primary server runs on port 18940 with DFlash-2 enabled.", tags=["infra"])
+        assert mgr.stats["episodes_pending"] == 2
+        res = mgr.run_sleep()
+        assert res["status"] == "ok"
+        assert res["cards_total"] == 1
+        assert mgr.stats["episodes_pending"] == 0
+        hits = mgr.recall("What port does the primary server run on?")
+        assert len(hits) == 1
+        assert "18940" in hits[0]["fact"]
+        ctx = mgr.format_memory_context("port 18940")
+        assert "[MemT Recalled Memory]" in ctx
+
+
+def test_verify_python_candidate_fastpath():
+    from council import _verify_python_candidate
+    ok, msg = _verify_python_candidate("```python\ndef add(a, b): return a + b\n```", verify_script="assert add(2, 3) == 5")
+    assert ok is True
+    ok2, msg2 = _verify_python_candidate("```python\ndef add(a, b): return a - b\n```", verify_script="assert add(2, 3) == 5")
+    assert ok2 is False

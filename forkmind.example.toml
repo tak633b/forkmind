@@ -1,0 +1,32 @@
+# ForkMind v2.0 All-in-One Fleet Configuration Example
+# Copy to `forkmind.toml` and fill in your local model paths, then run:
+#   python cli.py up --profile full   # 4-model ultimate local stack (~48 GB unified RAM)
+#   python cli.py up --profile lite   # Ultra-lightweight 10.5 GB swarm (fits 16 GB Macs!)
+
+[profiles]
+full = ["qwen4_memt", "neutrino2", "smolswarm9b", "forkmind"]
+lite = ["neutrino2", "smolswarm9b", "forkmind"]
+
+[[nodes]]
+name = "qwen4_memt"
+role = "Reasoning + MemT/Sleep"
+health_url = "http://127.0.0.1:18941/v1/models"
+cmd = "mlx_lm.server --model mlx-community/Qwen4-35B-A3B-4bit-text --host 127.0.0.1 --port 18941"
+
+[[nodes]]
+name = "neutrino2"
+role = "4.84GB Council Judge"
+health_url = "http://127.0.0.1:18942/v1/models"
+cmd = "fermion serve neutrino-2 --host 127.0.0.1 --port 18942"
+
+[[nodes]]
+name = "smolswarm9b"
+role = "9B Blackboard Swarm"
+health_url = "http://127.0.0.1:18943/health"
+cmd = "llama-server -m /path/to/SmolSwarm-9B-Q4_K_M.gguf --host 127.0.0.1 --port 18943 --parallel 4 -c 32768 -ngl 99 --reasoning-budget 0"
+
+[[nodes]]
+name = "forkmind"
+role = "Core MLX Engine + UI"
+health_url = "http://127.0.0.1:18940/health"
+cmd = "python server.py --host 0.0.0.0 --port 18940 --model-dir /path/to/primary-model --cache-dir ./kv_cache_disk --memory-dir ./memory_store --peer-url http://127.0.0.1:18941/v1 --council-judge-url http://127.0.0.1:18942/v1 --council-judge-model neutrino-2 --swarm-url http://127.0.0.1:18943/v1 --swarm-model smolswarm-9b"

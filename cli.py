@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
-"""ForkMind v1.5 CLI:
-  - `forkmind serve ...`   : Start OpenAI + Anthropic + Responses + `/ui` server
+"""ForkMind v2.0 CLI:
+  - `forkmind up ...`      : Launch entire 4-model ultimate fleet in one command (`--profile full|lite`)
+  - `forkmind status ...`  : Show live health & latency of all fleet nodes
+  - `forkmind down`        : Stop all managed fleet nodes cleanly
+  - `forkmind sleep ...`   : Run MemT/Sleep episodic memory consolidation into UDR
+  - `forkmind serve ...`   : Start OpenAI + Anthropic + Responses + `/ui` server directly
   - `forkmind doctor ...`  : Inspect live server health & accelerator status
   - `forkmind bench ...`   : Run quick live throughput & protocol benchmark
   - `forkmind ask ...`     : Run a single local query via ForkMind
@@ -26,6 +30,10 @@ def _cmd_doctor(url: str) -> None:
     print(f"Engram       : {'ON (' + str(h.get('engram_mode')) + ')' if h.get('engram_enabled') else 'OFF'}")
     print(f"SearXNG      : {h.get('search_url') or 'OFF'}")
     print(f"Peer Oracle  : {h.get('peer_oracle') or 'OFF'}")
+    print(f"Council Judge: {h.get('council_judge') or 'self'}")
+    print(f"Swarm Peer   : {h.get('swarm_peer') or 'OFF'}")
+    ms = h.get("memory_stats") or {}
+    print(f"MemT / Sleep : cards={ms.get('cards_total', 0)} pending={ms.get('episodes_pending', 0)} sleeps={ms.get('sleep_runs', 0)}")
     print(f"SSD KV Cache : {h.get('cache_dir') or 'OFF'} (kv_bits={h.get('kv_bits') or 'fp16'})")
     print(f"Dashboard UI : {base}/ui")
 
@@ -87,9 +95,37 @@ def _cmd_bench(url: str) -> None:
     print(f"[4. Responses API] {dt_r:.2f}s | status={rr['status']} | output_text={rr['output_text']!r}")
 
 
+def _cmd_sleep(url: str, force: bool = False) -> None:
+    base = url.rstrip("/")
+    req = urllib.request.Request(
+        f"{base}/v1/memory/sleep",
+        data=json.dumps({"force": force}).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=90) as r:
+        res = json.loads(r.read().decode("utf-8"))
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+
+
 def main() -> None:
-    ap = argparse.ArgumentParser(prog="forkmind", description="ForkMind v1.5 Monolithic MLX Inference Engine CLI")
+    ap = argparse.ArgumentParser(prog="forkmind", description="ForkMind v2.0 All-in-One Apple Silicon MLX AI Fleet CLI")
     sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p_up = sub.add_parser("up", help="Launch the entire ForkMind multi-model fleet in one command")
+    p_up.add_argument("--profile", choices=["full", "lite"], default="full")
+    p_up.add_argument("--config", default=None)
+    p_up.add_argument("--wait", type=int, default=90)
+
+    p_st = sub.add_parser("status", help="Show live status of all fleet nodes")
+    p_st.add_argument("--profile", choices=["full", "lite"], default="full")
+    p_st.add_argument("--config", default=None)
+
+    sub.add_parser("down", help="Stop all managed fleet nodes")
+
+    p_sl = sub.add_parser("sleep", help="Run MemT/Sleep episodic memory consolidation into UDR")
+    p_sl.add_argument("--url", default="http://127.0.0.1:18940")
+    p_sl.add_argument("--force", action="store_true")
 
     p_srv = sub.add_parser("serve", help="Start ForkMind HTTP/SSE server")
     p_srv.add_argument("extra", nargs=argparse.REMAINDER, help="Arguments forwarded to server.py")
@@ -106,7 +142,18 @@ def main() -> None:
     p_ask.add_argument("--knowledge-dir", default=None)
 
     args = ap.parse_args()
-    if args.cmd == "doctor":
+    if args.cmd == "up":
+        from fleet import fleet_up
+        fleet_up(config_path=args.config, profile=args.profile, wait_sec=args.wait)
+    elif args.cmd == "status":
+        from fleet import fleet_status
+        fleet_status(config_path=args.config, profile=args.profile)
+    elif args.cmd == "down":
+        from fleet import fleet_down
+        fleet_down()
+    elif args.cmd == "sleep":
+        _cmd_sleep(args.url, force=args.force)
+    elif args.cmd == "doctor":
         _cmd_doctor(args.url)
     elif args.cmd == "bench":
         _cmd_bench(args.url)

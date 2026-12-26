@@ -15,3 +15,7 @@ adapters/
 *_bench.json
 
 kv_cache_disk/
+memory_store/
+logs/
+forkmind.toml
+.forkmind_fleet.pids.json

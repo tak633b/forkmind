@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "forkmind"
-version = "1.7.0"
-description = "Monolithic Apple Silicon MLX Inference Engine + Agent Harness: Batched DFlash-2 Continuous Batching, RAM+SSD Prefix KV Cache, Zero-Copy Engram, OpenAI/Anthropic APIs, and 3-Tier Entropy-Triggered Knowledge Rescue."
+version = "2.0.0"
+description = "All-in-One Apple Silicon MLX AI Fleet & Inference Engine: Batched DFlash-2 Continuous Batching, RAM+SSD Prefix KV Cache, Zero-Copy Engram, MemT/Sleep Consolidation, Auto-Routed 4-Model Swarm Council, and Single-Command Fleet CLI."
 readme = "README.md"
 requires-python = ">=3.10"
 license = {text = "MIT"}
@@ -31,7 +31,9 @@ py-modules = [
     "embeddings",
     "engine",
     "engram",
+    "fleet",
     "harness",
+    "memory_sleep",
     "profiles",
     "rescue",
     "server",

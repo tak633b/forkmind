@@ -1,6 +1,6 @@
 # ForkMind
 
-**Local Models, Ganging Up on the Cloud — Monolithic Apple Silicon MLX Inference Engine + Auto-Routed Swarm Council (v1.9)**
+**Local Models, Ganging Up on the Cloud — All-in-One Apple Silicon MLX AI Fleet + Auto-Routed Swarm Council + MemT/Sleep (v2.0)**
 
 > **Headline Result (15-Task Hard Logic, Math & Python Execution Benchmark — 100% Local on Apple M5 Max):**
 > - Solo `Glimmer 1.5-30B`: **`10/15 (66.7%)`**
@@ -157,7 +157,9 @@ Evaluated on 10 competition-level Math + Tricky Python Execution tasks (`benchma
 - **Multi-Model Auto-Detection (`profiles.py`)**: Plug-and-play support for `Glimmer`, `Qwen3`, `Llama`, `Gemma`, `DeepSeek`, etc. via `--model-dir` & `--served-model-name`.
 - **Batched DFlash-2 Continuous Batching (`batcher.py`)**: Seamless hybrid switching between solo DFlash-2 (`166–263 tok/s`) and GPU-batched DFlash-2 (`BatchKVCache` / `BatchRotatingKVCache`, `bs=8`, `2.8 ms` ragged rollback) + priority queue (`priority` / `X-ForkMind-Priority`).
 - **RAM + SSD Persistent Prefix KV Cache (`engine.py`)**: `--cache-dir` survives server restarts (`24.2×` faster cold prefill) + optional `--kv-bits 4|8` KV quantization.
-- **Parallel Heterogeneous Verified Council (`council.py`, `rescue.py`)**: `forkmind-council` with local Batched DFlash-2 branches (`n_branches=0..10`), concurrent external `peers`, isolated Python execution verification (`verify_code` / `verify_script` with Verified Fast-Path), and **Auto-Effort + Think-Budget Capping Rescue** (`reasoning_effort="auto"`, `think_budget=2560`).
+- **Single-Command Multi-Model Fleet Orchestrator (`fleet.py`, `forkmind.example.toml`, `cli.py`)**: Launch, monitor, and stop the entire 4-specialist local AI stack (`Glimmer+LoRA+DFlash-2+Engram` + `Qwen4-35B` + `Neutrino-2` + `SmolSwarm-9B`) with one command: `python cli.py up --profile full` (48 GB M-Max/Ultra) or `--profile lite` (10.5 GB swarm for 16 GB Macs).
+- **MemT Episodic Memory & Sleep Consolidation (`memory_sleep.py`)**: Persistent episodic buffer (`/v1/memory/add`, `/v1/memory/search`, `use_memory: true`) + on-demand **Sleep** consolidation (`/v1/memory/sleep` / `python cli.py sleep`) that compacts episodes, resolves contradictions via your reasoning peer, and auto-syncs consolidated memory cards into live UDR for `<1 ms` recall.
+- **Parallel Heterogeneous Verified Council (`council.py`, `rescue.py`)**: `forkmind-council` with auto-routed presets (`auto` / `fast` / `code` / `verify` / `lite`), local Batched DFlash-2 branches (`n_branches=0..10`), concurrent external `peers`, isolated Python execution verification (`verify_code` / `verify_script` with Verified Fast-Path), Round-2 Shared Blackboard repair, and **Auto-Effort + Think-Budget Capping Rescue** (`reasoning_effort="auto"`, `think_budget=2560`).
 - **Zero-Copy Static Knowledge Engram (`engram.py`)**: `52 MB` FP16 adapter + zero-copy `mmap` into Qwen4 Layer-1 PLE with entropy-gated Layer-0 injection.
 - **3-Tier Entropy & Loop Knowledge Rescue (`rescue.py`)**: `UDR` (Local Index) → `SearXNG` (`--search-url`) → `Peer Oracle` (`--peer-url`), including streaming lookahead protection.
 - **Multi-Protocol APIs + Tools/JSON Schema + Vision + Embeddings (`compat_api.py`, `structured.py`, `vision.py`, `embeddings.py`)**:
@@ -175,29 +177,41 @@ git clone https://github.com/tak633b/forkmind.git
 cd forkmind
 pip install -e .
 
-# 1. Start ForkMind with Batched DFlash-2, SSD Prefix KV, Engram, SearXNG & Neutrino-2 Council Judge
+# 1. One-Command Ultimate 4-Model Fleet Launch (copy & edit forkmind.example.toml -> forkmind.toml)
+cp forkmind.example.toml forkmind.toml
+python cli.py up --profile full      # 4-model ultimate stack (Glimmer + Qwen4 + Neutrino-2 + SmolSwarm-9B)
+# python cli.py up --profile lite    # Ultra-light 10.5 GB swarm (fits 16 GB Macs!)
+python cli.py status                 # Live health & ping across all fleet nodes
+python cli.py down                   # Stop all managed fleet nodes cleanly
+
+# 2. Or start the standalone ForkMind server directly
 python server.py \
   --host 0.0.0.0 --port 18940 \
   --model-dir /path/to/glimmer15-qat-mlx-4bit \
   --draft-model-dir /path/to/ja-dflash2-v2-bf16 \
   --engram-adapter ./adapters/qwen4_ple_glimmer15.safetensors \
   --cache-dir ./kv_cache_disk \
+  --memory-dir ./memory_store \
   --search-url http://127.0.0.1:8888 \
+  --peer-url http://127.0.0.1:18941/v1 \
   --council-judge-url http://127.0.0.1:18942/v1 \
-  --council-judge-model neutrino-2
+  --council-judge-model neutrino-2 \
+  --swarm-url http://127.0.0.1:18943/v1 \
+  --swarm-model smolswarm-9b
 
-# 2. Open the real-time dashboard & SSE playground
-open http://127.0.0.1:18940/ui
-
-# 3. Call `forkmind-council` (3x parallel Glimmer + Neutrino-2 Judge)
+# 3. Call `forkmind-council` with zero-config `preset: "auto"` (or run MemT/Sleep consolidation)
 curl http://127.0.0.1:18940/v1/chat/completions \
   -H "Content-Type: application/json" \
   -d '{
     "model": "forkmind-council",
+    "preset": "auto",
+    "use_memory": true,
     "messages": [{"role": "user", "content": "What is the exact number of derangements of 6 distinct items?"}]
   }'
+python cli.py sleep  # Consolidate episodic memories into UDR
 
-# 4. Run diagnostics & live benchmark
+# 4. Open dashboard & run diagnostics / live benchmark
+open http://127.0.0.1:18940/ui
 python cli.py doctor --url http://127.0.0.1:18940
 python cli.py bench  --url http://127.0.0.1:18940
 ```
@@ -206,7 +220,10 @@ python cli.py bench  --url http://127.0.0.1:18940
 
 ## 日本語サマリ
 
-**ForkMind v1.7** は、**「ローカル LLM が束になってクラウドに挑む」** ための Apple Silicon（MLX）モノリシック推論エンジンです。
+**ForkMind v2.0** は、**「ローカル LLM が束になってクラウドに挑む」** ための Apple Silicon（MLX）統合 AI フリート＆推論エンジンの集大成です。
+
+- **ワンコマンド 4 モデル艦隊起動（`python cli.py up --profile full|lite`）**：`Glimmer+LoRA+DFlash-2+Engram`・`Qwen4-35B (MemT/Sleep)`・`Neutrino-2 (4.84 GB)`・`SmolSwarm-9B (5.68 GB)` を `forkmind.toml` から一括起動・死活監視・停止。16 GB Mac 向けの超軽量 `--profile lite`（合計 10.5 GB）も搭載。
+- **MemT エピソード記憶 ＋ Sleep 記憶統合（`memory_sleep.py`）**：`/v1/memory/add` で蓄積したエピソードを `python cli.py sleep`（`/v1/memory/sleep`）で重複圧縮＆矛盾解消し、ライブ UDR へ自動同期。`use_memory: true` で `<1 ms` 想起。
 
 - **1プロセス・追加 VRAM 0 GB で 3 並列合議（`forkmind-council`）**：Prefix KV を1回だけ Prefill して **Batched DFlash-2** で 3 つの異なる視点ブランチを同時並列生成し、別系統の小型推論ジャッジ（`Neutrino-2` 4.84 GB 等）で検証・統合。
 - **高難度プログラミング＆空間推論ベンチ（`BigCodeBench-Hard` 20問 / `ARC-AGI-1` 20問 — v1.9 総当たり検証）**：

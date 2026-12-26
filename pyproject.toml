@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "forkmind"
-version = "0.4.0"
-description = "Monolithic Apple Silicon MLX inference engine + agent harness with Forkable KV Cache, GPU Token-Entropy Auto Gear-Shift, KV-Rollback Self-Healing, and Uncertainty-Driven Retrieval (UDR)."
+version = "1.5.0"
+description = "Monolithic Apple Silicon MLX Inference Engine + Agent Harness: Batched DFlash-2 Continuous Batching, RAM+SSD Prefix KV Cache, Zero-Copy Engram, OpenAI/Anthropic APIs, and 3-Tier Entropy-Triggered Knowledge Rescue."
 readme = "README.md"
 requires-python = ">=3.10"
 license = {text = "MIT"}
@@ -15,5 +15,24 @@ dependencies = [
     "numpy>=1.26.0",
 ]
 
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
 [project.scripts]
 forkmind = "cli:main"
+
+[tool.setuptools]
+py-modules = [
+    "batcher",
+    "cli",
+    "compat_api",
+    "dashboard",
+    "engine",
+    "engram",
+    "harness",
+    "profiles",
+    "rescue",
+    "server",
+    "structured",
+    "udr",
+]

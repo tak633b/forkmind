@@ -1,6 +1,6 @@
 # ForkMind
 
-**Monolithic Apple Silicon MLX Inference Engine + Agent Harness (v1.4)** — unifying multi-model serving, **Batched DFlash-2 Speculative Continuous Batching**, persistent SSD Prefix KV caching + optional KV quantization, OpenAI `tools` & `response_format` JSON Schema, zero-copy Engram grafting, priority scheduling, and 3-tier entropy/loop-triggered knowledge rescue (`UDR` → `SearXNG` → `Peer Oracle`) in a single Python/MLX process.
+**Monolithic Apple Silicon MLX Inference Engine + Agent Harness (v1.5)** — unifying multi-model serving, **Batched DFlash-2 Speculative Continuous Batching**, RAM+SSD Persistent Prefix KV caching, OpenAI (`/v1/chat/completions`, `/v1/responses`) & Anthropic (`/v1/messages`) APIs, `tools` & `json_schema`, zero-copy Engram grafting, 3-tier entropy/loop-triggered knowledge rescue (`UDR` → `SearXNG` → `Peer Oracle`), and a built-in real-time `/ui` dashboard in a single Python/MLX process.
 
 Instead of treating an LLM as an opaque HTTP black box, **ForkMind** directly couples inference internals (`BatchKVCache` / `BatchRotatingKVCache`, Layer-0 Engram hooks, and per-token GPU Shannon entropy) with speculative decoding and self-healing agent loops — delivering **up to `166.6 tok/s` single-user decoding**, **`79.6 tok/s` 4-way concurrent SSE batching**, **`85 ms` TTFT**, and **cloud-competitive reasoning/factual reliability** on any `mlx_lm`-compatible model.
 
@@ -27,6 +27,10 @@ Instead of treating an LLM as an opaque HTTP black box, **ForkMind** directly co
 6. **3-Tier Streaming Lookahead & Post-Decode Knowledge Rescue (`rescue.py`)**
    - Computes exact vectorized GPU Shannon entropy $H(p_t) = \log\sum e^{z_i} - \sum p_i z_i$ and detects degenerate n-gram repetition loops at every step — confident generations pay **0 ms** rescue cost.
    - Escalates cleanly through **Tier 1 (Local UDR)** → **Tier 1.5 (Local SearXNG Web Search `--search-url`)** → **Tier 2 (Optional OpenAI-compatible Peer Oracle `--peer-url`)**.
+7. **Built-In Real-Time Dashboard (`/ui`) & Multi-Protocol APIs (`dashboard.py`, `compat_api.py`)**
+   - Zero-dependency live monitoring dashboard + interactive SSE playground at `http://<host>:<port>/ui`.
+   - Drop-in compatibility across **OpenAI `/v1/chat/completions`**, **OpenAI `/v1/responses`**, and **Anthropic `/v1/messages`** (including `tool_use`, `thinking` blocks, and SSE streaming).
+   - Unified CLI (`forkmind serve`, `forkmind doctor`, `forkmind bench`, `forkmind ask`) + `pytest` unit test suite (`tests/test_forkmind.py`).
 
 ---
 

@@ -1,0 +1,133 @@
+#!/usr/bin/env python3
+"""Unit test suite for ForkMind v1.5 (runs fast with zero GPU requirement)."""
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from compat_api import (
+    anthropic_to_openai_request,
+    openai_to_anthropic_response,
+    openai_to_responses_response,
+    responses_to_openai_request,
+)
+from dashboard import DASHBOARD_HTML
+from profiles import ModelProfile, clean_model_output
+from rescue import SearXNGClient, has_repetition_loop
+from structured import (
+    extract_and_validate_json,
+    parse_tool_calls,
+    prepare_messages_for_tools_and_schema,
+)
+
+
+def test_repetition_loop_detector():
+    assert not has_repetition_loop([1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
+    assert has_repetition_loop([10, 20, 30, 40] * 3)
+    assert has_repetition_loop([1, 2] + [7, 8, 9, 10] * 3 + [99])
+
+
+def test_searxng_query_cleaner():
+    sc = SearXNGClient("http://127.0.0.1:8888")
+    assert sc._clean_query("日本で最初にノーベル化学賞を受賞した科学者は誰ですか？人名のみ簡潔に答えて。") == "日本で最初にノーベル化学賞を受賞した科学者は誰ですか？"
+    assert sc._clean_query("Who discovered penicillin? Answer concisely.") == "Who discovered penicillin?"
+
+
+def test_tools_prepare_and_parse():
+    tools = [{
+        "type": "function",
+        "function": {
+            "name": "get_weather",
+            "description": "Weather lookup",
+            "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]},
+        },
+    }]
+    msgs = prepare_messages_for_tools_and_schema([{"role": "user", "content": "Weather in Tokyo?"}], tools=tools, tool_choice="auto")
+    assert msgs[0]["role"] == "system"
+    assert "get_weather" in msgs[0]["content"]
+
+    raw = '<tool_call>{"name": "get_weather", "arguments": {"city": "Tokyo"}}</tool_call>'
+    calls, rem = parse_tool_calls(raw, tools)
+    assert len(calls) == 1
+    assert calls[0]["function"]["name"] == "get_weather"
+    assert json.loads(calls[0]["function"]["arguments"]) == {"city": "Tokyo"}
+    assert rem == ""
+
+
+def test_json_schema_validation():
+    rf = {
+        "type": "json_schema",
+        "json_schema": {
+            "name": "city",
+            "schema": {"type": "object", "required": ["city", "country"]},
+        },
+    }
+    txt, ok = extract_and_validate_json('```json\n{"city": "Kyoto", "country": "Japan"}\n```', rf)
+    assert ok is True
+    assert json.loads(txt) == {"city": "Kyoto", "country": "Japan"}
+
+    _, ok_bad = extract_and_validate_json('{"city": "Kyoto"}', rf)
+    assert ok_bad is False
+
+
+def test_anthropic_compat_roundtrip():
+    req = anthropic_to_openai_request({
+        "model": "claude-local",
+        "system": "Be concise.",
+        "messages": [{"role": "user", "content": [{"type": "text", "text": "Hi"}]}],
+        "tools": [{"name": "calc", "description": "math", "input_schema": {"type": "object"}}],
+        "tool_choice": {"type": "any"},
+        "max_tokens": 128,
+    }, default_model="forkmind")
+    assert req["messages"][0] == {"role": "system", "content": "Be concise."}
+    assert req["tool_choice"] == "required"
+    assert req["tools"][0]["function"]["name"] == "calc"
+
+    resp = openai_to_anthropic_response(
+        "claude-local", None, "thought", [{"id": "call_1", "function": {"name": "calc", "arguments": '{"x": 1}'}}],
+        10, 5, 4,
+    )
+    assert resp["stop_reason"] == "tool_use"
+    assert resp["content"][0]["type"] == "thinking"
+    assert resp["content"][1]["type"] == "tool_use"
+    assert resp["content"][1]["input"] == {"x": 1}
+    assert resp["usage"]["cache_read_input_tokens"] == 4
+
+
+def test_responses_compat_roundtrip():
+    req = responses_to_openai_request({
+        "model": "forkmind",
+        "instructions": "Respond in JSON.",
+        "input": "Hello",
+        "max_output_tokens": 64,
+        "text": {"format": {"type": "json_object"}},
+    }, default_model="forkmind")
+    assert req["messages"][0]["role"] == "system"
+    assert req["response_format"] == {"type": "json_object"}
+
+    resp = openai_to_responses_response("forkmind", '{"ok": true}', [], 12, 4, 8, {"tok_per_sec": 99.0})
+    assert resp["object"] == "response"
+    assert resp["output_text"] == '{"ok": true}'
+    assert resp["usage"]["input_tokens_details"]["cached_tokens"] == 8
+
+
+def test_clean_model_output_profiles():
+    p_gl = ModelProfile("glimmer", "muse_glimmer_text", 6656, 202048, "glimmer", True, True, {1})
+    ans, reas = clean_model_output("to=self thinking here to=user Final answer", p_gl, keep_thinking=True)
+    assert ans == "Final answer"
+    assert reas == "thinking here"
+
+    p_qw = ModelProfile("qwen", "qwen3", 1024, 151936, "qwen3", False, True, {1})
+    ans2, reas2 = clean_model_output("<think>step 1</think>42", p_qw, keep_thinking=True)
+    assert ans2 == "42"
+    assert reas2 == "step 1"
+
+
+def test_dashboard_html_present():
+    assert "ForkMind" in DASHBOARD_HTML
+    assert "/v1/chat/completions" in DASHBOARD_HTML
+    assert "/v1/messages" in DASHBOARD_HTML
+    assert "/v1/responses" in DASHBOARD_HTML

@@ -24,6 +24,13 @@ from pathlib import Path
 from typing import Optional
 
 from batcher import ContinuousBatchScheduler
+from compat_api import (
+    anthropic_to_openai_request,
+    openai_to_anthropic_response,
+    openai_to_responses_response,
+    responses_to_openai_request,
+)
+from dashboard import DASHBOARD_HTML
 from engine import DEFAULT_DRAFT_DIR, DEFAULT_ENGRAM_ADAPTER, ForkMindEngine, GLIMMER_DIR, GLIMMER_LORA
 from harness import ForkMindHarness
 from profiles import clean_model_output, format_chat_with_boundary
@@ -166,11 +173,22 @@ def make_handler(state: ForkMindState):
             self.wfile.write(f"data: {json.dumps(obj, ensure_ascii=False)}\n\n".encode("utf-8"))
             self.wfile.flush()
 
+        def _send_html(self, html: str):
+            raw = html.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
         def do_GET(self):
+            if self.path in ("/", "/ui", "/dashboard"):
+                self._send_html(DASHBOARD_HTML)
+                return
             if self.path == "/health":
                 self._send_json(200, {
                     "status": "ok",
-                    "engine": "ForkMind-v1.4",
+                    "engine": "ForkMind-v1.5",
                     "served_model": primary_id,
                     "model_family": state.profile.family,
                     "model_type": state.profile.model_type,
@@ -195,7 +213,7 @@ def make_handler(state: ForkMindState):
                 self._send_json(200, {"object": "list", "data": MODELS})
             elif self.path == "/v1/stats":
                 self._send_json(200, {
-                    "engine": "ForkMind-v1.4",
+                    "engine": "ForkMind-v1.5",
                     "served_model": primary_id,
                     "model_family": state.profile.family,
                     "dflash_enabled": state.engine.draft is not None,
@@ -223,6 +241,89 @@ def make_handler(state: ForkMindState):
             if self.path == "/v1/knowledge/index":
                 n = state.add_knowledge_dir(body.get("folder", ""))
                 self._send_json(200, {"indexed_chunks": n, "total_docs": state.index.N})
+                return
+
+            if self.path in ("/v1/messages", "/v1/responses"):
+                is_anthropic = self.path == "/v1/messages"
+                norm = anthropic_to_openai_request(body, primary_id) if is_anthropic else responses_to_openai_request(body, primary_id)
+                model_id = norm["model"]
+                tools = norm.get("tools")
+                tool_choice = norm.get("tool_choice")
+                response_format = norm.get("response_format")
+                messages = prepare_messages_for_tools_and_schema(
+                    norm["messages"], tools=tools, tool_choice=tool_choice, response_format=response_format
+                )
+                enable_think = str(norm.get("reasoning_effort", "none")).lower() not in ("none", "off", "false", "")
+                priority = parse_priority(body, self.headers)
+                full_ids, sys_boundary = format_chat_with_boundary(
+                    state.engine.tok, state.profile, messages, enable_think=enable_think
+                )
+                prompt_tokens = len(full_ids)
+                t0 = time.perf_counter()
+                out_q, _ = state.scheduler.submit_decode(
+                    token_ids=full_ids,
+                    system_boundary=sys_boundary,
+                    max_tokens=norm["max_tokens"],
+                    temperature=norm["temperature"],
+                    top_p=norm["top_p"],
+                    priority=priority,
+                    engram_mode="entropy",
+                )
+                gen_ids: list[int] = []
+                meta_info = {"cached_tokens": 0, "new_prefill_tokens": prompt_tokens, "prefill_ms": 0.0}
+                decode_sec = 1e-6
+                while True:
+                    ev = out_q.get()
+                    if ev.kind == "meta":
+                        meta_info.update(ev.meta)
+                    elif ev.kind == "token":
+                        gen_ids.append(ev.tok_id)
+                    elif ev.kind in ("done", "error"):
+                        decode_sec = max(float(ev.meta.get("decode_sec", 1e-6)), 1e-6)
+                        break
+
+                raw_text = state.engine.tok.decode(gen_ids, skip_special_tokens=True).strip()
+                text, reasoning_text = clean_model_output(raw_text, state.profile, keep_thinking=enable_think)
+                parsed_tcs, rem_text = parse_tool_calls(text, tools) if tools else ([], text)
+                if parsed_tcs:
+                    text = rem_text or None
+                elif response_format:
+                    text, _ = extract_and_validate_json(text, response_format)
+
+                comp_tokens = len(gen_ids)
+                cached_toks = int(meta_info.get("cached_tokens", 0))
+                if is_anthropic:
+                    resp_obj = openai_to_anthropic_response(
+                        model_id, text, reasoning_text, parsed_tcs, prompt_tokens, comp_tokens, cached_toks
+                    )
+                    if norm.get("stream"):
+                        self.send_response(200)
+                        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                        self.send_header("Cache-Control", "no-cache")
+                        self.end_headers()
+                        msg_start = dict(resp_obj)
+                        msg_start["content"] = []
+                        self.wfile.write(f"event: message_start\ndata: {json.dumps({'type': 'message_start', 'message': msg_start}, ensure_ascii=False)}\n\n".encode("utf-8"))
+                        for idx_b, blk in enumerate(resp_obj["content"]):
+                            self.wfile.write(f"event: content_block_start\ndata: {json.dumps({'type': 'content_block_start', 'index': idx_b, 'content_block': blk}, ensure_ascii=False)}\n\n".encode("utf-8"))
+                            if blk.get("type") == "text":
+                                self.wfile.write(f"event: content_block_delta\ndata: {json.dumps({'type': 'content_block_delta', 'index': idx_b, 'delta': {'type': 'text_delta', 'text': blk['text']}}, ensure_ascii=False)}\n\n".encode("utf-8"))
+                            self.wfile.write(f"event: content_block_stop\ndata: {json.dumps({'type': 'content_block_stop', 'index': idx_b})}\n\n".encode("utf-8"))
+                        self.wfile.write(f"event: message_delta\ndata: {json.dumps({'type': 'message_delta', 'delta': {'stop_reason': resp_obj['stop_reason']}, 'usage': {'output_tokens': comp_tokens}})}\n\n".encode("utf-8"))
+                        self.wfile.write(b"event: message_stop\ndata: {\"type\": \"message_stop\"}\n\n")
+                        self.wfile.flush()
+                        return
+                    self._send_json(200, resp_obj)
+                    return
+
+                fm_meta = {
+                    "tok_per_sec": round(comp_tokens / decode_sec, 1),
+                    "cached_tokens": cached_toks,
+                    "elapsed_sec": round(time.perf_counter() - t0, 3),
+                }
+                self._send_json(200, openai_to_responses_response(
+                    model_id, text, parsed_tcs, prompt_tokens, comp_tokens, cached_toks, fm_meta
+                ))
                 return
 
             if self.path != "/v1/chat/completions":

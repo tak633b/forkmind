@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "forkmind"
-version = "1.5.0"
+version = "1.6.0"
 description = "Monolithic Apple Silicon MLX Inference Engine + Agent Harness: Batched DFlash-2 Continuous Batching, RAM+SSD Prefix KV Cache, Zero-Copy Engram, OpenAI/Anthropic APIs, and 3-Tier Entropy-Triggered Knowledge Rescue."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -27,6 +27,7 @@ py-modules = [
     "cli",
     "compat_api",
     "dashboard",
+    "embeddings",
     "engine",
     "engram",
     "harness",
@@ -35,4 +36,5 @@ py-modules = [
     "server",
     "structured",
     "udr",
+    "vision",
 ]

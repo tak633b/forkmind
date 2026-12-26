@@ -15,6 +15,7 @@ from compat_api import (
     responses_to_openai_request,
 )
 from dashboard import DASHBOARD_HTML
+from embeddings import ForkMindEmbedder
 from profiles import ModelProfile, clean_model_output
 from rescue import SearXNGClient, has_repetition_loop
 from structured import (
@@ -22,6 +23,7 @@ from structured import (
     parse_tool_calls,
     prepare_messages_for_tools_and_schema,
 )
+from vision import extract_vision_prompt_and_images, message_has_images
 
 
 def test_repetition_loop_detector():
@@ -131,3 +133,27 @@ def test_dashboard_html_present():
     assert "/v1/chat/completions" in DASHBOARD_HTML
     assert "/v1/messages" in DASHBOARD_HTML
     assert "/v1/responses" in DASHBOARD_HTML
+    assert "/v1/embeddings" in DASHBOARD_HTML
+
+
+def test_vision_message_detection_and_extract():
+    assert not message_has_images([{"role": "user", "content": "hello"}])
+    msgs = [{
+        "role": "user",
+        "content": [
+            {"type": "text", "text": "What is in this image?"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}},
+        ],
+    }]
+    assert message_has_images(msgs)
+    prompt, imgs, tmps = extract_vision_prompt_and_images(msgs)
+    assert "What is in this image?" in prompt
+    assert len(imgs) == 1
+    assert len(tmps) == 1
+    import os
+    os.unlink(tmps[0])
+
+
+def test_embedder_pretty_name():
+    assert ForkMindEmbedder._pretty_name("/x/models--cl-nagoya--ruri-v3-130m/snapshots/abc") == "cl-nagoya/ruri-v3-130m"
+    assert ForkMindEmbedder._pretty_name("/x/models--BAAI--bge-m3/snapshots/abc") == "BAAI/bge-m3"

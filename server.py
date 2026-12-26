@@ -31,12 +31,14 @@ from compat_api import (
     responses_to_openai_request,
 )
 from dashboard import DASHBOARD_HTML
+from embeddings import ForkMindEmbedder
 from engine import DEFAULT_DRAFT_DIR, DEFAULT_ENGRAM_ADAPTER, ForkMindEngine, GLIMMER_DIR, GLIMMER_LORA
 from harness import ForkMindHarness
 from profiles import clean_model_output, format_chat_with_boundary
 from rescue import KnowledgeRescue, PeerOracleClient, SearXNGClient
 from structured import extract_and_validate_json, parse_tool_calls, prepare_messages_for_tools_and_schema
 from udr import ForkMindUDR, HybridKnowledgeIndex
+from vision import ForkMindVision, message_has_images
 
 
 _PRIORITY_MAP = {
@@ -105,6 +107,7 @@ class ForkMindState:
         search_url: Optional[str] = None,
         cache_dir: Optional[str] = None,
         kv_bits: Optional[int] = None,
+        embed_model: Optional[str] = None,
         served_model_name: Optional[str] = None,
         max_batch_size: int = 8,
     ):
@@ -125,6 +128,8 @@ class ForkMindState:
         self.search_client = SearXNGClient(search_url) if search_url else None
         self.peer = PeerOracleClient(peer_url, model_id=peer_model, api_key=peer_api_key) if peer_url else None
         self.rescue = KnowledgeRescue(self.index, search_client=self.search_client, peer=self.peer)
+        self.embedder = ForkMindEmbedder(model_path=embed_model)
+        self.vision = ForkMindVision(model_dir=model_dir, profile=self.profile)
         self.scheduler = ContinuousBatchScheduler(self.engine, max_batch_size=max_batch_size)
 
     def add_knowledge_dir(self, folder: str) -> int:
@@ -188,7 +193,7 @@ def make_handler(state: ForkMindState):
             if self.path == "/health":
                 self._send_json(200, {
                     "status": "ok",
-                    "engine": "ForkMind-v1.5",
+                    "engine": "ForkMind-v1.6",
                     "served_model": primary_id,
                     "model_family": state.profile.family,
                     "model_type": state.profile.model_type,
@@ -200,6 +205,10 @@ def make_handler(state: ForkMindState):
                     "search_url": state.search_client.base_url if state.search_client else None,
                     "cache_dir": str(state.engine.cache_dir) if state.engine.cache_dir else None,
                     "kv_bits": state.engine.kv_bits,
+                    "embed_model": state.embedder.model_name if state.embedder.available else None,
+                    "vision_supported": state.vision.supported,
+                    "embed_stats": state.embedder.stats,
+                    "vision_stats": state.vision.stats,
                     "active_batch_size": state.scheduler.active_batch_size,
                     "queue_depth": state.scheduler.queue_depth,
                     "batch_stats": state.scheduler.stats,
@@ -213,7 +222,7 @@ def make_handler(state: ForkMindState):
                 self._send_json(200, {"object": "list", "data": MODELS})
             elif self.path == "/v1/stats":
                 self._send_json(200, {
-                    "engine": "ForkMind-v1.5",
+                    "engine": "ForkMind-v1.6",
                     "served_model": primary_id,
                     "model_family": state.profile.family,
                     "dflash_enabled": state.engine.draft is not None,
@@ -241,6 +250,26 @@ def make_handler(state: ForkMindState):
             if self.path == "/v1/knowledge/index":
                 n = state.add_knowledge_dir(body.get("folder", ""))
                 self._send_json(200, {"indexed_chunks": n, "total_docs": state.index.N})
+                return
+
+            if self.path == "/v1/embeddings":
+                raw_in = body.get("input", [])
+                texts = [raw_in] if isinstance(raw_in, str) else [str(x) for x in raw_in]
+                dims = body.get("dimensions")
+                try:
+                    vecs, tok_cnt = state.embedder.embed(texts, dimensions=dims)
+                except Exception as e:
+                    self._send_json(500, {"error": {"message": str(e), "type": "embedding_error"}})
+                    return
+                self._send_json(200, {
+                    "object": "list",
+                    "data": [
+                        {"object": "embedding", "index": i, "embedding": v}
+                        for i, v in enumerate(vecs)
+                    ],
+                    "model": body.get("model") or state.embedder.model_name,
+                    "usage": {"prompt_tokens": tok_cnt, "total_tokens": tok_cnt},
+                })
                 return
 
             if self.path in ("/v1/messages", "/v1/responses"):
@@ -335,6 +364,48 @@ def make_handler(state: ForkMindState):
             tools = body.get("tools")
             tool_choice = body.get("tool_choice")
             response_format = body.get("response_format")
+
+            # Multimodal Vision Fast-Route (`image_url` / base64 image blocks)
+            if message_has_images(raw_messages):
+                max_tokens = int(body.get("max_tokens", 512))
+                temperature = float(body.get("temperature", 0.0))
+                stream = bool(body.get("stream", False))
+                effort = str(body.get("reasoning_effort", "none")).lower()
+                enable_think = effort not in ("none", "off", "false", "")
+                priority = parse_priority(body, self.headers)
+                cid = f"chatcmpl-{uuid.uuid4().hex[:12]}"
+                created = int(time.time())
+                try:
+                    ans, reas, comp_toks, dt_v = state.scheduler.run_exclusive(
+                        lambda: state.vision.generate(
+                            raw_messages, max_tokens=max_tokens, temperature=temperature, enable_think=enable_think
+                        ),
+                        priority=priority,
+                    )
+                except Exception as e:
+                    self._send_json(500, {"error": {"message": str(e), "type": "vision_error"}})
+                    return
+                usage_v = {"prompt_tokens": 0, "completion_tokens": comp_toks, "total_tokens": comp_toks}
+                meta_v = {"mode": "vision", "elapsed_sec": dt_v}
+                if stream:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.end_headers()
+                    self._send_sse({"id": cid, "object": "chat.completion.chunk", "created": created, "model": model_id, "choices": [{"index": 0, "delta": {"role": "assistant", "content": ans}, "finish_reason": "stop"}], "usage": usage_v, "forkmind_meta": meta_v})
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
+                    return
+                msg_v: dict = {"role": "assistant", "content": ans}
+                if reas:
+                    msg_v["reasoning_content"] = reas
+                self._send_json(200, {
+                    "id": cid, "object": "chat.completion", "created": created, "model": model_id,
+                    "choices": [{"index": 0, "message": msg_v, "finish_reason": "stop"}],
+                    "usage": usage_v, "forkmind_meta": meta_v,
+                })
+                return
+
             messages = prepare_messages_for_tools_and_schema(
                 raw_messages, tools=tools, tool_choice=tool_choice, response_format=response_format
             )
@@ -709,6 +780,7 @@ def main() -> None:
     ap.add_argument("--search-url", default=None, help="Optional local SearXNG URL for Tier-1.5 live web search rescue")
     ap.add_argument("--cache-dir", default=None, help="Optional SSD directory for persistent Prefix KV Cache across restarts")
     ap.add_argument("--kv-bits", type=int, default=None, choices=[4, 8], help="Optional KV cache quantization bits (4 or 8)")
+    ap.add_argument("--embed-model", default=None, help="Optional local embedding model path for /v1/embeddings")
     ap.add_argument("--max-batch-size", type=int, default=8, help="Max concurrent GPU batch size (Continuous Batching)")
     ap.add_argument("--knowledge-dir", default=None)
     args = ap.parse_args()
@@ -742,6 +814,7 @@ def main() -> None:
         draft_model_dir=draft_dir, engram_adapter_path=engram_path,
         peer_url=args.peer_url, peer_model=args.peer_model, peer_api_key=args.peer_api_key,
         search_url=args.search_url, cache_dir=args.cache_dir, kv_bits=args.kv_bits,
+        embed_model=args.embed_model,
         served_model_name=args.served_model_name, max_batch_size=args.max_batch_size,
     )
     print(

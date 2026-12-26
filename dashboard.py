@@ -135,7 +135,7 @@ DASHBOARD_HTML = r"""<!doctype html>
     <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
       <strong>Live SSE Playground</strong>
       <div class="endpoints">
-        <span>OpenAI: <code>/v1/chat/completions</code> <code>/v1/responses</code></span>
+        <span>OpenAI: <code>/v1/chat/completions</code> <code>/v1/responses</code> <code>/v1/embeddings</code></span>
         <span>Anthropic: <code>/v1/messages</code></span>
         <span>Stats: <code>/v1/stats</code></span>
       </div>
@@ -190,6 +190,8 @@ async function poll() {
       ["SearXNG", Boolean(d.search_url)],
       ["Peer", Boolean(d.peer_oracle)],
       ["SSD-KV", Boolean(d.cache_dir)],
+      ["Embed", Boolean(d.embed_model)],
+      ["Vision", Boolean(d.vision_supported)],
     ];
     $("pills").innerHTML = pills.map(([k, on]) => `<span class="pill ${on ? "on" : ""}">${k}: ${on ? "ON" : "OFF"}</span>`).join("");
 

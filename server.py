@@ -105,6 +105,8 @@ class ForkMindState:
         peer_url: Optional[str] = None,
         peer_model: Optional[str] = None,
         peer_api_key: str = "",
+        council_judge_url: Optional[str] = None,
+        council_judge_model: Optional[str] = None,
         search_url: Optional[str] = None,
         cache_dir: Optional[str] = None,
         kv_bits: Optional[int] = None,
@@ -132,7 +134,12 @@ class ForkMindState:
         self.embedder = ForkMindEmbedder(model_path=embed_model)
         self.vision = ForkMindVision(model_dir=model_dir, profile=self.profile)
         self.scheduler = ContinuousBatchScheduler(self.engine, max_batch_size=max_batch_size)
-        self.council = ForkMindCouncil(self.engine, self.scheduler, default_peer=self.peer)
+        self.council_judge = (
+            PeerOracleClient(council_judge_url, model_id=council_judge_model, timeout_sec=45.0)
+            if council_judge_url
+            else self.peer
+        )
+        self.council = ForkMindCouncil(self.engine, self.scheduler, default_peer=self.council_judge)
 
     def add_knowledge_dir(self, folder: str) -> int:
         new_docs = load_knowledge_dir(folder)
@@ -204,6 +211,7 @@ def make_handler(state: ForkMindState):
                     "engram_enabled": state.engine.engram is not None,
                     "engram_mode": state.engine.engram.mode if state.engine.engram else "off",
                     "peer_oracle": state.peer.model_id if state.peer else None,
+                    "council_judge": state.council_judge.model_id if state.council_judge else "self",
                     "search_url": state.search_client.base_url if state.search_client else None,
                     "cache_dir": str(state.engine.cache_dir) if state.engine.cache_dir else None,
                     "kv_bits": state.engine.kv_bits,
@@ -231,6 +239,7 @@ def make_handler(state: ForkMindState):
                     "dflash_enabled": state.engine.draft is not None,
                     "engram_enabled": state.engine.engram is not None,
                     "peer_oracle": state.peer.model_id if state.peer else None,
+                    "council_judge": state.council_judge.model_id if state.council_judge else "self",
                     "search_url": state.search_client.base_url if state.search_client else None,
                     "active_batch_size": state.scheduler.active_batch_size,
                     "queue_depth": state.scheduler.queue_depth,
@@ -817,6 +826,8 @@ def main() -> None:
     ap.add_argument("--peer-url", default=None, help="Optional OpenAI-compatible Peer Oracle URL for uncertainty rescue")
     ap.add_argument("--peer-model", default=None, help="Optional Peer Oracle model ID (auto-detected if omitted)")
     ap.add_argument("--peer-api-key", default="")
+    ap.add_argument("--council-judge-url", default=None, help="Optional dedicated Judge URL for forkmind-council (defaults to --peer-url)")
+    ap.add_argument("--council-judge-model", default=None, help="Optional dedicated Judge model ID for forkmind-council")
     ap.add_argument("--search-url", default=None, help="Optional local SearXNG URL for Tier-1.5 live web search rescue")
     ap.add_argument("--cache-dir", default=None, help="Optional SSD directory for persistent Prefix KV Cache across restarts")
     ap.add_argument("--kv-bits", type=int, default=None, choices=[4, 8], help="Optional KV cache quantization bits (4 or 8)")
@@ -853,6 +864,7 @@ def main() -> None:
         args.model_dir, adapter, args.knowledge_dir,
         draft_model_dir=draft_dir, engram_adapter_path=engram_path,
         peer_url=args.peer_url, peer_model=args.peer_model, peer_api_key=args.peer_api_key,
+        council_judge_url=args.council_judge_url, council_judge_model=args.council_judge_model,
         search_url=args.search_url, cache_dir=args.cache_dir, kv_bits=args.kv_bits,
         embed_model=args.embed_model,
         served_model_name=args.served_model_name, max_batch_size=args.max_batch_size,

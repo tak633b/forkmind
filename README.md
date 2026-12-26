@@ -41,7 +41,39 @@ User Prompt ─► Prefix  ├──► Branch 2 (analytical, temp=0.35) ──�
 | 🏆 **`ForkMind Council` (`Glimmer ×3` + `Neutrino-2`, Local)** | **`14/15 (93.3%)`** | **`5/5 (100%)`** | **`5/5 (100%)`** | **`4/5`** | **`3.64 s`** (**`1.73×` faster than Cloud**) |
 | Cloud `opencode/deepseek-v4.1-flash-free` | `15/15 (100.0%)` | `5/5` | `5/5` | `5/5` | `6.30 s` (36.2s peak spike) |
 
-### 2. Verifier Size & Family Ablation (10 Cognitive-Trap & Math Problems)
+### 2. Council Scaling Law: Branch Count (`N = 1..10`) & Commander Model Leaderboard (`HARD_10`)
+
+Evaluated on 10 competition-level Math + Tricky Python Execution tasks (`benchmarks/bench_council_scaling.py`, `benchmarks/bench_commanders.py`):
+
+#### A. Branch Count Scaling (`Glimmer 1.5 × N` Batched DFlash-2 → `Neutrino-2` Judge)
+
+| Branches (`N`) | Total Score | Math (5) | Python Exec (5) | Avg Total | Stage 1 (Batch) | Stage 2 (Judge) | Takeaway |
+|---:|---:|---:|---:|---:|---:|---:|---|
+| `N = 1` (Solo) | `6/10` | `2/5` | `4/5` | `0.90 s` | `0.90 s` | `0.00 s` | Baseline |
+| 🏆 **`N = 2`** | **`10/10 (100%)`** | **`5/5`** | **`5/5`** | **`4.07 s`** | **`1.40 s`** | **`2.68 s`** | **Sweet spot: clean low-temp diversity (`0.0 + 0.30`), zero noise** |
+| `N = 3` | `8/10` | `5/5` | `3/5` | `5.18 s` | `2.39 s` | `2.79 s` | Higher-temp branch introduces subtle code mutation bugs |
+| `N = 5` | `9/10` | `5/5` | `4/5` | `6.41 s` | `3.19 s` | `3.22 s` | Good for broad brainstorming |
+| `N = 8` | `9/10` | `5/5` | `4/5` | `7.91 s` | `4.65 s` | `3.26 s` | Diminishing returns vs Judge context load |
+| `N = 10` | `9/10` | `5/5` | `4/5` | `9.26 s` | `5.75 s` | `3.51 s` | All 10 branches run in **1 GPU batch (`0 GB` extra VRAM)** |
+
+#### B. Commander (Judge) Model Leaderboard (`Glimmer 1.5 × 2` Parallel → Swappable Commander)
+
+| Commander (Judge) Model | Extra RAM | Total Score | Math (5) | Python Exec (5) | Avg Total (Judge) | Key Finding |
+|---|---:|---:|---:|---:|---:|---|
+| *Solo `Glimmer 1.5-30B` (no judge)* | *0 GB* | `6/10` | `2/5` | `4/5` | `0.90 s` (`0.00 s`) | Baseline |
+| `Gemma-4-E4B-it` (4bit) | `~3.0 GB` | `4/10` | `2/5` | `2/5` | `6.03 s` (`4.22 s`) | Too weak to judge a 30B worker (degrades code) |
+| `Qwen3-1.7B` (bf16) | `~3.4 GB` | `6/10` | `2/5` | `4/5` | `4.86 s` (`3.36 s`) | Rescues `H6` code, flat on competition math |
+| `Qwen3.5-4B` (4bit) | `~2.5 GB` | `6/10` | `2/5` | `4/5` | `3.00 s` (`1.52 s`) | Fast judge (`1.52 s`), rescues `H6`, flat on math |
+| `Glimmer 1.5-30B` Self-Judge | `0 GB` | `6/10` | `2/5` | `4/5` | `2.31 s` (`0.85 s`) | Same-model blind spots limit lift |
+| `Qwen3.5-9B` (4bit) | `~5.5 GB` | `7/10` | `2/5` | **`5/5`** | `3.82 s` (`2.08 s`) | **100% Python exec**, still misses competition math |
+| 🏆 **`Neutrino-2` (26.4B compressed)** | **`4.84 GB`** | **`10/10 (100%)`** | **`5/5`** | **`5/5`** | **`4.07 s`** (`2.68 s`) | **Best RAM-to-intelligence ratio (beats 9B in less RAM!)** |
+| 🏆 **`Qwen4-35B` (`:18941`)** | **`~20 GB`** | **`10/10 (100%)`** | **`5/5`** | **`5/5`** | **`2.42 s`** (**`0.80 s`**) | **Fastest 10/10 when 20 GB extra RAM is available** |
+
+*(Note: `LiquidAI/LFM3-1.7B-MLX-4bit` requires upstream `mlx_lm.models.lfm3` support not yet in `mlx_lm 0.32.3`; will be added to the table once supported.)*
+
+> **Design Rule**: A Commander model must cross a reasoning-intelligence threshold to lift a 30B worker on hard math/coding (`1.7B–4B` non-reasoning models stay flat or degrade; `9B` unlocks 5/5 coding; `Neutrino-2 4.84 GB` and `Qwen4-35B` jump straight to **`10/10`**!).
+
+### 3. Verifier Size & Family Ablation (10 Cognitive-Trap & Math Problems)
 
 | Architecture | Score | Avg Latency | Extra RAM | Key Finding |
 |---|---:|---:|---:|---|

@@ -70,13 +70,19 @@ class PeerOracleClient:
             pass
         return "default"
 
-    def query(self, messages: list[dict], max_tokens: int = 384, temperature: float = 0.0) -> Optional[str]:
+    def query(
+        self,
+        messages: list[dict],
+        max_tokens: int = 384,
+        temperature: float = 0.0,
+        reasoning_effort: str = "none",
+    ) -> Optional[str]:
         payload = {
             "model": self.model_id,
             "messages": messages,
             "max_tokens": max(int(max_tokens), 512),
             "temperature": float(temperature),
-            "reasoning_effort": "low",
+            "reasoning_effort": reasoning_effort,
         }
         try:
             req = urllib.request.Request(

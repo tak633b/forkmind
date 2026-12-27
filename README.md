@@ -2,11 +2,11 @@
 
 **Local Models, Ganging Up on the Cloud — All-in-One Apple Silicon MLX AI Fleet + Auto-Routed Swarm Council + MemT/Sleep (v2.0)**
 
-> **v2.0 Headline Results (100% Local on Apple M5 Max, Zero-Leak):**
-> - 🏆 **`HARD_10` (Competition Math + Algorithms)**: **`10/10 (100%)`** at **`2.42 s`** (`Qwen4` Judge) / **`4.07 s`** (`Neutrino-2 4.84 GB` Judge) — **ties or beats all 8 tested cloud models** (`GLM-5.3-Flash`, `DeepSeek-V4.1-Flash`, `Gemini-3-Flash`, `Gemini-4-Argon`, etc.) while running **`1.3×–8.2×` faster** with zero 17–76 s cloud spikes.
-> - 🏆 **`BigCodeBench-Hard` (20 Real-World Python `unittest` Tasks)**: **`6/20 (30.0%)`** (`preset="code"`: `Qwen4(auto)` + `SmolSwarm-9B` → `Neutrino-2`, `temp=0.0`) — **beats Cloud `GLM-5.3-Flash` (`4/20`, `8.31 s`) by +50% relative**!
+> **v2.1 Headline Results (100% Local on Apple M5 Max, Zero-Leak):**
+> - 🏆 **`HARD_10` (Competition Math + Algorithms)**: **`10/10 (100%)`** in **`2.07 s`** (**Solo `Qwen4-Opt`**, Splash 1.9.2 + DFlash2, `300–336 tok/s`, ~19 GB RAM) and **`2.42 s`** (`ForkMind Council N=2 + Qwen4`) / **`4.07 s`** (`Neutrino-2 4.84 GB`) — **beats all 8 tested cloud models** (`GLM-5.3-Flash`, `DeepSeek-V4.1-Flash`, `Gemini-3-Flash`, `Gemini-4-Argon`, etc.) while running **`2.5×–9.6×` faster** with zero cloud spikes.
+> - 🏆 **`BigCodeBench-Hard` (20 Real-World Python `unittest` Tasks)**: **`6/20 (30.0%)`** achieved **SOLO** by **`Inkling-2-Mini` (`budget=2560`, Splash 1.9.2 + DFlash2, ~16 GB RAM, `200+ tok/s`)** AND by **`ForkMind` `preset="code"` (`M6`: `Qwen4(auto)` + `SmolSwarm-9B` → `Neutrino-2`)** — **beating Cloud `GLM-5.3-Flash` (`4/20`, `8.31 s`) by +50% relative**!
 > - 🏆 **`ARC-AGI-1` Public Eval (20 Tasks)**: **`8/20 (40.0%)`** consistently across both Vision+2D and Dual-View single zero-leak runs (`2.67×` standalone `3/20`, **100% train→test generalization**), cracking `17cae0c1` (which Cloud `GLM-5.3-Flash` missed!) with a **`13/20 (65.0%)`** verifiable local union!
-> - 🏆 **One-Command Fleet (`python cli.py up --profile full|lite`) + MemT/Sleep**: Launch the entire 4-specialist local AI stack (or ultra-light **10.5 GB** `lite` swarm for 16 GB Macs) with a single command, complete with **MemT episodic memory + Sleep contradiction-resolving consolidation**.
+> - 🏆 **One-Command Fleet (`python cli.py up --profile duo|full|lite`) + MemT/Sleep**: Launch the **New Best 2-Pillar Duo (`Qwen4-Opt` ~19 GB + `Inkling-2-Mini` ~16 GB = ~35 GB)**, the full 4-specialist stack, or the **10.5 GB** `lite` swarm for 16 GB Macs with a single command.
 
 **ForkMind v2.0** turns a single Apple Silicon machine into a unified, self-improving local AI fleet. Instead of juggling fragmented scripts or treating LLMs as opaque HTTP black boxes, ForkMind combines **Batched DFlash-2 Speculative Continuous Batching (up to `263 tok/s` solo / `118.3 tok/s` 4-way parallel)**, **RAM + SSD Persistent Prefix KV Caching (`24.2×` cold-start speedup)**, **Zero-Copy Static Knowledge Engram (`52 MB`)**, **MemT Episodic Memory + Sleep Consolidation**, **3-Tier Entropy-Triggered Knowledge Rescue (`UDR → SearXNG → Peer`)**, and an **Auto-Routed 4-Model Swarm Council (`forkmind-council`)** behind one OpenAI + Anthropic compatible endpoint and a single-command CLI (`forkmind up|status|down|sleep`).
 
@@ -100,8 +100,10 @@ Full combinatorial matrix & role-swap results (`benchmarks/bench_combinatorial_m
 
 | Architecture / Model | Host / RAM | Score (20) | Avg Latency | Passed Task IDs |
 |---|---|---:|---:|---|
-| 🏆 **`ForkMind` `preset="code"` (`M6`: `Qwen4(auto)` + `SmolSwarm-9B` → `Neutrino-2`)** | **100% Local (`temp=0.0`)** | **`6/20 (30%)`** | `12.32 s` | `13, 19, 129, 308, 310, 368` |
+| 🏆 **Solo `Inkling-2-Mini` (`budget=2560`, Splash 1.9.2 + DFlash2)** | **100% Local (~16 GB)** | **`6/20 (30%)`** | `18.22 s` | `13, 19, 123, 129, 308, 368` *(Solo `HARD_10`: `10/10` @ `5.75s`!)* |
+| 🏆 **`ForkMind` `preset="code"` (`M6`: `Qwen4(auto)` + `SmolSwarm-9B` → `Neutrino-2`)** | **100% Local (~30 GB, `temp=0.0`)** | **`6/20 (30%)`** | `12.32 s` | `13, 19, 129, 308, 310, 368` |
 | 🏆 **`ForkMind` `Swap-B` (`Qwen4-35B×2 Auto-Effort 2560` → `Neutrino-2`)** | **100% Local** | **`6/20 (30%)`** | **`7.25 s`** | `13, 19, 129, 308, 310, 368` |
+| Solo `Qwen4-Opt` (`mlx-4bit-text`, Splash 1.9.2 + DFlash2, `budget=2560`) | **100% Local (~19 GB)** | `3/20 (15%)` | **`6.23 s`** | `19, 161, 308` *(Solo `HARD_10`: **`10/10` @ `2.07s`**, `336 tok/s`!)* |
 | `ForkMind` `Swap-C` (`Neutrino-2×2` → `Qwen4-35B` Judge) | 100% Local | `4/20 (20%)` | **`5.72 s`** | `19, 123, 129, 310` |
 | `ForkMind` `M5` (`Qwen4(auto)` + `Neutrino-2` → `SmolSwarm-9B` Judge) | 100% Local | `4/20 (20%)` | `17.36 s` | `13, 19, 129, 308` |
 | Cloud `GLM-5.3-Flash` (OpenCode Go) | Cloud | `4/20 (20%)` | `8.31 s` | `13, 19, 308, 368` |

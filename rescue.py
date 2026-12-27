@@ -101,7 +101,10 @@ class PeerOracleClient:
     ) -> Optional[str]:
         eff = (reasoning_effort or "none").strip().lower()
         req_effort = "high" if eff == "auto" else eff
-        first_max = max(int(max_tokens), int(think_budget)) if req_effort == "high" else max(int(max_tokens), 512)
+        if req_effort == "high":
+            first_max = int(think_budget) + max(int(max_tokens), 1024)
+        else:
+            first_max = max(int(max_tokens), 512)
         payload = {
             "model": self.model_id,
             "messages": messages,
@@ -109,6 +112,8 @@ class PeerOracleClient:
             "temperature": float(temperature),
             "reasoning_effort": req_effort,
         }
+        if req_effort == "high":
+            payload["thinking_token_budget"] = int(think_budget)
         try:
             obj = self._post_chat(payload)
             msg = obj["choices"][0]["message"]

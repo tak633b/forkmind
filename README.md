@@ -170,6 +170,20 @@ Zero-leak evaluation: models synthesize `def transform(grid)` verified strictly 
 | Local Embeddings (`/v1/embeddings`, `ruri-v3-130m` on MPS) | Latency / Dimensions | **`201 ms`** warm (`512d` / Matryoshka `256d`) |
 | Multimodal Vision (`image_url` base64 via lazy `mlx_vlm`) | Latency / Post-VLM Text Speed | **`4.88 s`** cold OCR / **`211.4 tok/s`** text right after |
 
+### 8. Quantization Frontier & Large Local Models (M5 Max 128 GB)
+
+Single-model quantization & runtime benchmarks across `HARD_10`, `BigCodeBench-Hard` (20 tasks), and 20-prompt Japanese foreign-language leak checks (`benchmarks/quant_frontier_report.md`):
+
+| Model / Quant | Runtime | Size (GiB) | `HARD_10` | `BigCodeBench-Hard` (20) | JA Leak (20) | Decode (`tok/s`) |
+|---|---|---:|---|---|---|---:|
+| **`Muse-Glimmer-1.5-30B-UD-Q5_K_XL`** | **Splash 1.9.2 + DFlash2** | `20.28` | **`10/10`** (`9.38 s`) | **`5/20`** (`43.86 s`) | **`0/20`** | **`62.5`–`113.1`** |
+| `Muse-Glimmer-1.5-30B-UD-Q5_K_XL` | `llama.cpp` b13735 | `20.28` | `9/10` (`37.80 s`) | `4/20` (`65.09 s`) | `0/20` | `9.1`–`17.3` |
+| `Inkling-2-Mini-UD-Q4_K_XL` | `llama.cpp` b13735 | `16.42` | `9/10` (`23.23 s`) | `5/20` (`85.76 s`) | `0/20` | `30.9`–`46.6` |
+| 🏆 **`NemoChonk-Nano-95B-A7B-UD-Q4_K_XL`** | `llama.cpp` b13735 (`budget=2560`) | `49.72` | **`10/10`** (`18.26 s`) | **`6/20`** (`57.92 s`) | **`0/20`** | `42.0`–`55.4` |
+| `NemoChonk-Nano-95B-A7B-oQ4e-mtp` | `oMLX 0.8.7` (Lightning MTP) | `54.42` | `8/10` (`13.28 s`)* | `2/20` (`39.19 s`)* | `0/20` | **`75.8`–`94.0`** |
+
+*(Note: `*` `oQ4e-mtp` ran without a thinking-budget cap under `max_tokens=4096`, exhausting tokens in `[THINK]` on long coding prompts; `DeepSeek-V4.1-Flash IQ1_S` (`96.71 GiB`) + `Engram-IQ4_NL` (`103.0 GiB` `--ple`) achieved `5/5` math at `35.3–37.9 tok/s` before hitting 128 GB host memory pressure on longer generations when background GPU servers remained resident.)*
+
 ---
 
 ## Companion Hugging Face Artifacts

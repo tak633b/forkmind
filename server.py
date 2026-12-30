@@ -156,14 +156,49 @@ class ForkMindState:
             swarm_peer=self.swarm_peer,
         )
         mem_path = memory_dir or str(Path(__file__).resolve().parent / "memory_store")
+        self.engine.init_gradient_memory(mem_path)
+        self._last_gm_sleep: Optional[dict] = None
+
+        def _on_sleep_consolidate(cards: list[dict]) -> None:
+            self.add_knowledge_dir(str(Path(mem_path) / "udr_cards"))
+            try:
+                docs = [f"{c['topic']}: {c['fact']}" for c in cards if c.get("fact")]
+                if docs:
+                    self._last_gm_sleep = self.scheduler.run_exclusive(
+                        lambda: self.engine.consolidate_gradient_memory(docs),
+                        priority=10,
+                    )
+            except Exception as e:
+                self._last_gm_sleep = {"status": "error", "error": str(e)}
+
         # Prefer MemT-trained Qwen4 (self.peer) or Judge for Sleep consolidation
         self.memory = MemTSleepManager(
             mem_path,
             sleep_peer=self.peer or self.council_judge,
-            on_consolidate=lambda _cards: self.add_knowledge_dir(str(Path(mem_path) / "udr_cards")),
+            on_consolidate=_on_sleep_consolidate,
         )
         if (Path(mem_path) / "udr_cards").is_dir():
             self.add_knowledge_dir(str(Path(mem_path) / "udr_cards"))
+
+    def gradient_memory_stats(self) -> dict:
+        gm = self.engine.gradient_memory
+        if gm is None or not gm.banks:
+            return {
+                "enabled": False,
+                "active": False,
+                "num_docs": 0,
+                "target_layers": [],
+                "entries_per_layer": {},
+                "gm_path": str(self.engine.gm_path) if self.engine.gm_path else None,
+                "last_consolidation": self._last_gm_sleep,
+            }
+        snap = gm.stats_snapshot()
+        return {
+            "enabled": True,
+            **snap,
+            "gm_path": str(self.engine.gm_path) if self.engine.gm_path else None,
+            "last_consolidation": self._last_gm_sleep,
+        }
 
     def add_knowledge_dir(self, folder: str) -> int:
         new_docs = load_knowledge_dir(folder)
@@ -246,6 +281,7 @@ def make_handler(state: ForkMindState):
                     "vision_stats": state.vision.stats,
                     "council_stats": state.council.stats,
                     "memory_stats": state.memory.stats,
+                    "gradient_memory": state.gradient_memory_stats(),
                     "active_batch_size": state.scheduler.active_batch_size,
                     "queue_depth": state.scheduler.queue_depth,
                     "batch_stats": state.scheduler.stats,
@@ -256,7 +292,11 @@ def make_handler(state: ForkMindState):
                     "rescue_stats": state.rescue.stats,
                 })
             elif self.path == "/v1/memory/stats":
-                self._send_json(200, {"stats": state.memory.stats, "cards": state.memory.cards[-30:]})
+                self._send_json(200, {
+                    "stats": state.memory.stats,
+                    "gradient_memory": state.gradient_memory_stats(),
+                    "cards": state.memory.cards[-30:],
+                })
             elif self.path == "/v1/models":
                 self._send_json(200, {"object": "list", "data": MODELS})
             elif self.path == "/v1/stats":
@@ -318,6 +358,7 @@ def make_handler(state: ForkMindState):
 
             if self.path == "/v1/memory/sleep":
                 res = state.memory.run_sleep(force=bool(body.get("force", False)))
+                res["gradient_memory"] = state.gradient_memory_stats()
                 self._send_json(200, res)
                 return
 
@@ -478,7 +519,8 @@ def make_handler(state: ForkMindState):
             messages = prepare_messages_for_tools_and_schema(
                 raw_messages, tools=tools, tool_choice=tool_choice, response_format=response_format
             )
-            if bool(body.get("use_memory", False)):
+            use_memory = bool(body.get("use_memory", False))
+            if use_memory:
                 last_u = next((str(m.get("content", "")) for m in reversed(messages) if m.get("role") == "user"), "")
                 mem_ctx = state.memory.format_memory_context(last_u, top_k=int(body.get("memory_top_k", 4)))
                 if mem_ctx:
@@ -486,6 +528,15 @@ def make_handler(state: ForkMindState):
                         messages[0] = {"role": "system", "content": messages[0]["content"] + "\n\n" + mem_ctx}
                     else:
                         messages.insert(0, {"role": "system", "content": mem_ctx})
+            has_gm = state.engine.gradient_memory is not None and bool(state.engine.gradient_memory.banks)
+            gm_req = body.get("gradient_memory")
+            if gm_req is None:
+                gm_mode = "mors" if (use_memory and has_gm) else "off"
+            elif isinstance(gm_req, bool):
+                gm_mode = "mors" if (gm_req and has_gm) else "off"
+            else:
+                s_gm = str(gm_req).strip().lower()
+                gm_mode = s_gm if s_gm in ("mors", "always", "off") else "off"
             max_tokens = int(body.get("max_tokens", 1024))
             temperature = float(body.get("temperature", 0.0))
             top_p = float(body.get("top_p", 0.95))
@@ -517,6 +568,7 @@ def make_handler(state: ForkMindState):
                     sys_prompt = m.get("content", "")
                 elif m.get("role") == "user":
                     user_prompt = m.get("content", "")
+            gm_active = state.engine.should_activate_gradient_memory(user_prompt, mode=gm_mode)
 
             cid = f"chatcmpl-{uuid.uuid4().hex[:12]}"
             created = int(time.time())
@@ -592,6 +644,7 @@ def make_handler(state: ForkMindState):
                     top_p=top_p,
                     priority=priority,
                     engram_mode=engram_mode,
+                    gm_active=gm_active,
                 )
 
                 if stream:
@@ -726,6 +779,8 @@ def make_handler(state: ForkMindState):
                             "queue_wait_ms": meta_info["queue_wait_ms"],
                             "dflash": state.engine.draft is not None and not was_batched,
                             "engram": engram_mode if state.engine.engram else "off",
+                            "gradient_memory": gm_mode,
+                            "gradient_memory_active": gm_active,
                             "rescue_source": rescue_source, "rescue_reason": rescue_reason, "early_max_H": early_max_H,
                             "cached_tokens": meta_info["cached_tokens"],
                             "new_prefill_tokens": meta_info["new_prefill_tokens"],
@@ -825,6 +880,8 @@ def make_handler(state: ForkMindState):
                         "queue_wait_ms": meta_info["queue_wait_ms"],
                         "dflash": state.engine.draft is not None and not was_batched,
                         "engram": engram_mode if state.engine.engram else "off",
+                        "gradient_memory": gm_mode,
+                        "gradient_memory_active": gm_active,
                         "rescue_source": rescue_source, "rescue_reason": rescue_reason, "early_max_H": early_max_H,
                         "cached_tokens": meta_info["cached_tokens"],
                         "new_prefill_tokens": meta_info["new_prefill_tokens"],
@@ -838,18 +895,23 @@ def make_handler(state: ForkMindState):
             # Specialized Harness paths: `forkmind-udr`, `forkmind-deep`, or short auto coding/math/ja_schema
             full_ids, _ = format_chat_with_boundary(state.engine.tok, state.profile, messages, enable_think=enable_think)
             prompt_tokens = len(full_ids)
-            meta = {"mode": model_id, "priority": priority}
+            meta = {"mode": model_id, "priority": priority, "gradient_memory": gm_mode, "gradient_memory_active": gm_active}
             reasoning_text = ""
 
             def _run_harness():
-                if model_id == "forkmind-udr":
-                    res = state.udr.answer_udr(user_prompt, max_tokens=min(max_tokens, 256))
-                    ans, reas = clean_model_output(res.answer, state.profile, keep_thinking=False)
-                    return ans, reas, {"triggered_retrieval": res.triggered_retrieval, "early_max_H": res.early_max_entropy, "top_score": res.top_retrieval_score, "notes": res.notes}
-                cat = classify_prompt(user_prompt)
-                tr = state.harness.solve(user_prompt, cat)
-                ans, reas = clean_model_output(tr.answer, state.profile, keep_thinking=enable_think)
-                return ans, reas, {"category": cat, "gear_shifted": tr.gear_shifted, "branches": tr.branches_run, "rollbacks": tr.rollbacks, "notes": tr.notes}
+                activated = state.engine.set_gradient_memory_active(user_prompt, mode=gm_mode)
+                try:
+                    if model_id == "forkmind-udr":
+                        res = state.udr.answer_udr(user_prompt, max_tokens=min(max_tokens, 256))
+                        ans, reas = clean_model_output(res.answer, state.profile, keep_thinking=False)
+                        return ans, reas, {"triggered_retrieval": res.triggered_retrieval, "early_max_H": res.early_max_entropy, "top_score": res.top_retrieval_score, "notes": res.notes}
+                    cat = classify_prompt(user_prompt)
+                    tr = state.harness.solve(user_prompt, cat)
+                    ans, reas = clean_model_output(tr.answer, state.profile, keep_thinking=enable_think)
+                    return ans, reas, {"category": cat, "gear_shifted": tr.gear_shifted, "branches": tr.branches_run, "rollbacks": tr.rollbacks, "notes": tr.notes}
+                finally:
+                    if activated:
+                        state.engine.set_gradient_memory_active(None, mode="off")
 
             text, reasoning_text, extra_meta = state.scheduler.run_exclusive(_run_harness, priority=priority)
             meta.update(extra_meta)

@@ -261,3 +261,45 @@ def test_cow_shared_prefix_and_2pass_sdpa_exact():
     mx.eval(out_2pass, out_ref)
     max_diff = float(mx.max(mx.abs(out_2pass.astype(mx.float32) - out_ref.astype(mx.float32))))
     assert max_diff < 5e-3, f"2-pass SDPA mismatch: {max_diff}"
+
+
+def test_mors_gate_en_ja_activation_and_isolation():
+    from gradient_memory import MoRSGate, default_gm_layers
+
+    assert default_gm_layers(24) == [18, 21]
+    assert default_gm_layers(52) == [39, 46]
+
+    docs = [
+        "In February 2027, the Nordic Polar Directorate commissioned the icebreaker Boreal-9 from Solvikshamn.",
+        "2027年3月に設立された青葉量子観測所は、研究拠点を仙台市太白区の秋保西原地区に置いている。",
+    ]
+    gate = MoRSGate.from_documents(docs)
+    reloaded = MoRSGate.from_dict(gate.to_dict())
+
+    act_en, sc_en = reloaded.should_activate("What is the home port of icebreaker Boreal-9 from Nordic Polar Directorate?")
+    assert act_en is True and sc_en >= 0.08
+
+    act_ja, sc_ja = reloaded.should_activate("青葉量子観測所が研究拠点を置いている仙台市太白区の地区は？")
+    assert act_ja is True and sc_ja >= 0.08
+
+    for unrelated in (
+        "How many integers n with 1 <= n <= 1000 are divisible by neither 2, nor 3, nor 5?",
+        "Write a Python function `trap_rain_water(height: list[int]) -> int`.",
+        "1949年に日本人として初めてノーベル物理学賞を受賞した物理学者は誰ですか？",
+    ):
+        act_u, sc_u = reloaded.should_activate(unrelated)
+        assert act_u is False and sc_u == 0.0
+
+
+def test_gm_stopword_and_punctuation_filtering():
+    from gradient_memory import _is_stop_or_punct, extract_mors_signature
+
+    for sw in ("the", "is", "a", "of", "and", "in", "to", "for", "with", "の", "は", "が", "を", "に", "で", "と", "た", "だ", "。", "、", "  "):
+        assert _is_stop_or_punct(sw) is True, f"Expected stopword/punct: {sw!r}"
+
+    for content in ("Solvikshamn", "Boreal-9", "8420", "秋保西原地区", "クロシオ鉱"):
+        assert _is_stop_or_punct(content) is False, f"Expected content token: {content!r}"
+
+    sig = extract_mors_signature("The Boreal-9 is in a port of Solvikshamn, and the 青葉量子観測所は仙台市にある。")
+    assert "boreal-9" in sig and "solvikshamn" in sig
+    assert "the" not in sig and "and" not in sig and "in" not in sig

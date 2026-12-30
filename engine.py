@@ -45,6 +45,13 @@ except Exception:
     DEFAULT_ENGRAM_ADAPTER = Path("/Users/tak633b/projects/forkmind/adapters/qwen4_ple_glimmer15.safetensors")
     ForkMindEngram = None
 
+try:
+    from gradient_memory import GradientMemoryStore, default_gm_layers, resolve_model_components
+except Exception:
+    GradientMemoryStore = None
+    default_gm_layers = None
+    resolve_model_components = None
+
 from profiles import detect_model_profile
 
 
@@ -112,6 +119,7 @@ class ForkMindEngine:
         kv_bits: Optional[int] = None,
         kv_group_size: int = 64,
         cache_limit_gb: float = 4.0,
+        memory_dir: Optional[str] = None,
     ):
         mx.set_cache_limit(int(cache_limit_gb * 1024**3))
         t0 = time.perf_counter()
@@ -161,6 +169,9 @@ class ForkMindEngine:
         # Single-Flight barrier: prevents duplicate cold prefills of the same shared prefix
         self._sf_lock = threading.Lock()
         self._sf_inflight: dict[tuple[str, tuple[int, ...]], threading.Event] = {}
+        self.gpu_lock = threading.RLock()
+        self.gradient_memory: Optional[Any] = None
+        self.gm_path: Optional[Path] = None
         self.kv_bits = int(kv_bits) if kv_bits in (4, 8) else None
         self.kv_group_size = int(kv_group_size)
         self.cache_dir = Path(cache_dir) if cache_dir else None
@@ -183,12 +194,83 @@ class ForkMindEngine:
             "dflash_cycles": 0,
             "dflash_accepted_tokens": 0,
         }
+        if memory_dir:
+            self.init_gradient_memory(memory_dir)
         self.load_sec = time.perf_counter() - t0
 
+    def init_gradient_memory(self, memory_dir: str | Path) -> Optional[Any]:
+        """Configure `<memory_dir>/gradient_memory.safetensors`, auto-loading and installing inactive hooks if present."""
+        mem_d = Path(memory_dir)
+        mem_d.mkdir(parents=True, exist_ok=True)
+        self.gm_path = mem_d / "gradient_memory.safetensors"
+        if GradientMemoryStore is None:
+            return None
+        if self.gm_path.is_file():
+            with self.gpu_lock:
+                store = GradientMemoryStore.load(self.gm_path)
+                store.default_model = self.model
+                store.default_tok = self.tok
+                store.attach(self.model, eta=2.0, tau=0.72, enabled=False)
+                self.gradient_memory = store
+                return store
+        return self.gradient_memory
+
+    def consolidate_gradient_memory(self, docs: list[str]) -> dict[str, Any]:
+        """Index `docs` in one forward-backward pass under `self.gpu_lock` and persist to `self.gm_path`."""
+        if GradientMemoryStore is None:
+            return {"status": "unavailable", "reason": "gradient_memory module not loaded"}
+        clean_docs = [str(d).strip() for d in docs if str(d).strip()]
+        if not clean_docs:
+            return {"status": "skipped", "reason": "empty_docs"}
+        with self.gpu_lock:
+            if self.gradient_memory is None:
+                comps = resolve_model_components(self.model)
+                layers = default_gm_layers(comps["num_layers"])
+                self.gradient_memory = GradientMemoryStore(target_layers=layers, model=self.model, tok=self.tok)
+            meta = self.gradient_memory.index_documents(
+                clean_docs,
+                model=self.model,
+                tok=self.tok,
+                keep_attached=True,
+                verbose=False,
+            )
+            self.gradient_memory.attach(self.model, eta=2.0, tau=0.72, enabled=False)
+            if self.gm_path is not None:
+                self.gradient_memory.save(self.gm_path)
+            return {
+                "status": "ok",
+                **meta,
+                "gm_path": str(self.gm_path) if self.gm_path else None,
+            }
+
+    def should_activate_gradient_memory(self, query_text: Optional[str], mode: str = "mors") -> bool:
+        """Pure-CPU decision (<0.2 ms) on whether Gradient Memory hooks should activate for `query_text`."""
+        if self.gradient_memory is None or not self.gradient_memory.banks:
+            return False
+        m = (mode or "mors").strip().lower()
+        if m == "off":
+            return False
+        if m == "always":
+            return True
+        should, _ = self.gradient_memory.should_activate(query_text or "")
+        return should
+
+    def set_gradient_memory_active(self, query_text: Optional[str], mode: str = "mors") -> bool:
+        """Toggle installed Gradient Memory hooks cleanly per-request (`mors` | `always` | `off`)."""
+        if self.gradient_memory is None or not self.gradient_memory.banks:
+            return False
+        if not self.gradient_memory._attached_hooks:
+            self.gradient_memory.attach(self.model, eta=2.0, tau=0.72, enabled=False)
+        active = self.should_activate_gradient_memory(query_text, mode=mode)
+        self.gradient_memory.set_active(active)
+        return active
+
     def _engram_cache_tag(self) -> str:
-        if self.engram is None or self.engram.mode == "off":
-            return "off"
-        return str(self.engram.mode)
+        base = "off" if (self.engram is None or self.engram.mode == "off") else str(self.engram.mode)
+        gm = self.gradient_memory
+        if gm is not None and gm._attached_hooks and any(h._cfg.enabled for h in gm._attached_hooks.values()):
+            return f"{base}:gm1"
+        return base
 
     def _prefix_disk_paths(self, token_ids: list[int], engram_tag: Optional[str] = None) -> tuple[Path, Path]:
         etag = self._engram_cache_tag() if engram_tag is None else engram_tag

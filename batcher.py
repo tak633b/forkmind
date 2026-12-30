@@ -97,6 +97,7 @@ class _DecodeJob:
     top_p: float
     engram_mode: str
     out_q: queue.Queue
+    gm_active: bool = False
     enqueued_at: float = field(default_factory=time.perf_counter)
     cancel_ev: threading.Event = field(default_factory=threading.Event)
 
@@ -184,6 +185,7 @@ class ContinuousBatchScheduler:
         top_p: float = 0.95,
         priority: int = 5,
         engram_mode: str = "entropy",
+        gm_active: bool = False,
     ) -> tuple[queue.Queue, threading.Event]:
         out_q: queue.Queue = queue.Queue()
         with self._cond:
@@ -200,6 +202,7 @@ class ContinuousBatchScheduler:
                 top_p=top_p,
                 engram_mode=engram_mode,
                 out_q=out_q,
+                gm_active=bool(gm_active),
             )
             heapq.heappush(self._decode_heap, job)
             self._cond.notify_all()
@@ -217,6 +220,12 @@ class ContinuousBatchScheduler:
             raise ej.error
         return ej.result
 
+    @staticmethod
+    def _set_gm(eng, active: bool) -> None:
+        gm = getattr(eng, "gradient_memory", None)
+        if gm is not None and getattr(gm, "_attached_hooks", None):
+            gm.set_active(active)
+
     def _admit_job(self, job: _DecodeJob) -> tuple[Optional[_ActiveSlot], Optional[list[Any]]]:
         """Prefill `job` using Cross-Request Prefix KV Cache and emit its first token."""
         eng = self.engine
@@ -224,9 +233,13 @@ class ContinuousBatchScheduler:
         try:
             if eng.engram is not None:
                 eng.engram.mode = job.engram_mode
-            snap, cached_toks, new_toks, pf_sec = eng.prefill_with_prefix_cache(
-                job.token_ids, system_boundary=job.system_boundary
-            )
+            self._set_gm(eng, job.gm_active)
+            try:
+                snap, cached_toks, new_toks, pf_sec = eng.prefill_with_prefix_cache(
+                    job.token_ids, system_boundary=job.system_boundary
+                )
+            finally:
+                self._set_gm(eng, False)
             cache, logits = snap.fork()
             eng.stats["total_forks"] += 1
 
@@ -312,9 +325,11 @@ class ContinuousBatchScheduler:
             if alpha_d > 0.0:
                 ctx_v = list(slot.tail_token_ids) + slot.gen_ids[-8:] + draft_tokens[0].tolist()
                 eng.engram.set_context(ctx_v, alpha=alpha_d, is_decode=True)
+        self._set_gm(eng, slot.job.gm_active)
         try:
             v_logits = eng.model(verify_input, cache=slot.single_cache)
         finally:
+            self._set_gm(eng, False)
             if eng.engram is not None:
                 eng.engram.clear_context()
         v_hidden = mx.concatenate(eng.model._hidden_states, axis=-1).astype(mx.bfloat16)
@@ -380,7 +395,11 @@ class ContinuousBatchScheduler:
         eng = self.engine
         if slot.job.cancel_ev.is_set() or len(slot.gen_ids) >= slot.job.max_tokens:
             return True
-        out = eng.model(mx.array([[slot.last_tok]], dtype=mx.int32), cache=slot.single_cache)
+        self._set_gm(eng, slot.job.gm_active)
+        try:
+            out = eng.model(mx.array([[slot.last_tok]], dtype=mx.int32), cache=slot.single_cache)
+        finally:
+            self._set_gm(eng, False)
         toks, hs = _sample_from_logits_vec(
             out[:, -1, :].astype(mx.float32), [slot.job.temperature], [slot.job.top_p]
         )
@@ -434,7 +453,11 @@ class ContinuousBatchScheduler:
             [mx.array([[s.last_tok] for s in active], dtype=mx.int32), mx.concatenate(dts, axis=0)],
             axis=1,
         )
-        v_logits = eng.model(vi, cache=batch_cache)  # [B, bs, V]
+        self._set_gm(eng, any(s.job.gm_active for s in active))
+        try:
+            v_logits = eng.model(vi, cache=batch_cache)  # [B, bs, V]
+        finally:
+            self._set_gm(eng, False)
         v_hidden = mx.concatenate(eng.model._hidden_states, axis=-1).astype(mx.bfloat16)
 
         # Vectorized GPU Shannon entropy [B, bs]
@@ -631,7 +654,11 @@ class ContinuousBatchScheduler:
 
             try:
                 cur_toks = mx.array([[s.last_tok] for s in active], dtype=mx.int32)  # [B, 1]
-                logits = eng.model(cur_toks, cache=batch_cache)[:, -1, :].astype(mx.float32)  # [B, V]
+                self._set_gm(eng, any(s.job.gm_active for s in active))
+                try:
+                    logits = eng.model(cur_toks, cache=batch_cache)[:, -1, :].astype(mx.float32)  # [B, V]
+                finally:
+                    self._set_gm(eng, False)
                 nxts, hs = _sample_from_logits_vec(
                     logits,
                     [s.job.temperature for s in active],

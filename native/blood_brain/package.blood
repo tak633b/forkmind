@@ -1,0 +1,11 @@
+Package {
+    name: "blood_brain"
+    version: "0.1.0"
+    ffi: Ffi {
+        symbols: [
+            "forkmind_pend_verify",
+            "forkmind_photon_plan",
+            "forkmind_sleep_step",
+        ]
+    }
+}

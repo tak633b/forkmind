@@ -1,0 +1,311 @@
+// SPDX-License-Identifier: Apache-2.0
+// ForkMind v4 Native — Blood Brain (PEND Verifier, PHOTON Planner, 7-State Sleep Controller)
+// Zero-GC, ownership-safe, exported via C-ABI staticlib to Rust + Metal runtime.
+
+@repr(C) @derive(Copy)
+pub struct PendResult {
+    pub accepted: i32
+    pub bonus_token: i32
+    pub rescued: i32
+    pub concurrent_spans: i32
+    pub early_rejects: i32
+}
+
+@repr(C) @derive(Copy)
+pub struct PhotonPlan {
+    pub l0_hot_tokens: u32
+    pub l1_mid_chunks: u32
+    pub l2_coarse_chunks: u32
+    pub l3_archive_chunks: u32
+    pub compressed_kv_tokens: u32
+    pub max_concurrent_agents: u32
+}
+
+/// Exact PEND concurrent speculative verification (arXiv:2612.46503v1, Eq. 2-11).
+/// Operates on fixed-width draft blocks (V <= 32) with zero heap allocations on hot path.
+pub fn pend_verify_core(
+    draft_ids: [i32],
+    top1_ids: [i32],
+    r_vals: [f32],
+    c_vals: [f32],
+    tau_r: f32,
+    z0: f32,
+    lambda_z: f32,
+    tau_d: f32,
+    w_max: i32,
+) -> PendResult {
+    let v_len = draft_ids.len()
+    if v_len == 0 || top1_ids.len() <= v_len || r_vals.len() < v_len || c_vals.len() < v_len {
+        let b0 = if top1_ids.len() > 0 { top1_ids[0] } else { 0 }
+        return PendResult {
+            accepted: 0,
+            bonus_token: b0,
+            rescued: 0,
+            concurrent_spans: 0,
+            early_rejects: 0,
+        }
+    }
+
+    let eps: f32 = 0.000001
+    let mut_tau_r = if tau_r > eps { tau_r } else { eps }
+    let w_lim: u64 = if w_max > 0 { w_max.to_u64() } else { 1 }
+
+    let committed: u64 = 0
+    let rescued: i32 = 0
+    let concurrent_spans: i32 = 0
+    let early_rejects: i32 = 0
+    let pos: u64 = 0
+
+    // Fixed-size tracking arrays (max block size 32)
+    let p_active = Vec.filled(32, false)
+    let zero_f: f32 = 0.0
+    let p_num = Vec.filled(32, zero_f)
+    let p_den = Vec.filled(32, zero_f)
+    let p_req = Vec.filled(32, zero_f)
+
+    while pos < v_len {
+        if draft_ids[pos] == top1_ids[pos] {
+            committed = pos + 1
+            pos += 1
+            continue
+        }
+
+        let m_anc = pos
+        let r_anc = r_vals[m_anc]
+        if r_anc > tau_r {
+            break
+        }
+
+        let b_end = if m_anc + w_lim < v_len - 1 { m_anc + w_lim } else { v_len - 1 }
+        if b_end <= m_anc {
+            break
+        }
+
+        // Clear active pending slots
+        for k in 0..32 {
+            p_active[k] = false
+        }
+        let slot0 = m_anc % 32
+        p_active[slot0] = true
+        p_num[slot0] = 0.0
+        p_den[slot0] = 0.0
+        p_req[slot0] = z0 + lambda_z * (r_anc / mut_tau_r)
+
+        let active_cnt: u64 = 1
+        let saw_concurrent = false
+        let seg_committed = false
+        let commit_end = m_anc
+        let seg_rescued: i32 = 1
+
+        let t = m_anc + 1
+        while t <= b_end {
+            let c_t = c_vals[t]
+            let is_match = draft_ids[t] == top1_ids[t]
+            let r_t: f32 = if is_match { 0.0 } else { r_vals[t] }
+
+            // Eq. 7: update all active pending mismatches
+            for k in 0..32 {
+                if p_active[k] {
+                    p_num[k] = p_num[k] + c_t * r_t
+                    p_den[k] = p_den[k] + c_t
+                }
+            }
+
+            // Eq. 3: admit new mismatch at t if within gate
+            if !is_match {
+                if r_t > tau_r {
+                    break
+                }
+                let st = t % 32
+                p_active[st] = true
+                p_num[st] = 0.0
+                p_den[st] = 0.0
+                p_req[st] = z0 + lambda_z * (r_t / mut_tau_r)
+                active_cnt += 1
+                seg_rescued += 1
+                if active_cnt >= 2 {
+                    saw_concurrent = true
+                }
+            }
+
+            // Eq. 9: per-mismatch completion check
+            for k in 0..32 {
+                if p_active[k] {
+                    let denom = p_den[k] + eps
+                    if p_den[k] >= p_req[k] && (p_num[k] / denom) <= tau_d {
+                        p_active[k] = false
+                        if active_cnt > 0 {
+                            active_cnt -= 1
+                        }
+                    }
+                }
+            }
+
+            // Eq. 10: joint commitment when all pending mismatches resolve
+            if active_cnt == 0 {
+                seg_committed = true
+                commit_end = t
+                break
+            }
+            t += 1
+        }
+
+        if seg_committed {
+            committed = commit_end + 1
+            rescued += seg_rescued
+            if saw_concurrent {
+                concurrent_spans += 1
+            }
+            pos = commit_end + 1
+        } else {
+            early_rejects += 1
+            break
+        }
+    }
+
+    let acc_i32 = committed.to_i32()
+    let bonus = top1_ids[committed]
+    PendResult {
+        accepted: acc_i32,
+        bonus_token: bonus,
+        rescued: rescued,
+        concurrent_spans: concurrent_spans,
+        early_rejects: early_rejects,
+    }
+}
+
+/// PHOTON hierarchical context-compression & multi-agent slot planner.
+/// Partitions `total_tokens` into L0 (1x hot), L1 (4x mid), L2 (16x coarse), L3 (64x archive)
+/// and computes how many concurrent agents fit in `available_kv_mb`.
+pub fn photon_plan_core(
+    total_tokens: u32,
+    hot_window: u32,
+    available_kv_mb: u32,
+    kv_bytes_per_token: u32,
+) -> PhotonPlan {
+    let l0 = if total_tokens <= hot_window { total_tokens } else { hot_window }
+    let rem1 = if total_tokens > l0 { total_tokens - l0 } else { 0 }
+
+    let l1_cap: u32 = hot_window * 4
+    let l1_raw = if rem1 <= l1_cap { rem1 } else { l1_cap }
+    let l1_chunks = (l1_raw + 3) / 4
+    let rem2 = if rem1 > l1_raw { rem1 - l1_raw } else { 0 }
+
+    let l2_cap: u32 = hot_window * 16
+    let l2_raw = if rem2 <= l2_cap { rem2 } else { l2_cap }
+    let l2_chunks = (l2_raw + 15) / 16
+    let rem3 = if rem2 > l2_raw { rem2 - l2_raw } else { 0 }
+
+    let l3_chunks = (rem3 + 63) / 64
+    let comp_toks = l0 + l1_chunks + l2_chunks + l3_chunks
+
+    let bpt: u64 = if kv_bytes_per_token > 0 { kv_bytes_per_token.to_u64() } else { 16384 }
+    let per_agent_bytes: u64 = (if comp_toks > 0 { comp_toks.to_u64() } else { 1 }) * bpt
+    let avail_bytes: u64 = available_kv_mb.to_u64() * 1048576
+    let raw_agents: u64 = if per_agent_bytes > 0 { avail_bytes / per_agent_bytes } else { 1 }
+    let capped: u64 = if raw_agents == 0 {
+        1
+    } else if raw_agents > 256 {
+        256
+    } else {
+        raw_agents
+    }
+
+    PhotonPlan {
+        l0_hot_tokens: l0,
+        l1_mid_chunks: l1_chunks,
+        l2_coarse_chunks: l2_chunks,
+        l3_archive_chunks: l3_chunks,
+        compressed_kv_tokens: comp_toks,
+        max_concurrent_agents: capped.to_u32(),
+    }
+}
+
+/// 7-State Preemptible Sleep Controller (0=ACTIVE, 1=IDLE, 2=REFLECTING, 3=RUMINATING,
+/// 4=MEDITATING, 5=DREAMING, 6=VALIDATING). Any user activity immediately preempts to 0=ACTIVE.
+pub fn sleep_step_core(state: u32, idle_secs: u32, user_active: u32, pending_episodes: u32) -> u32 {
+    if user_active != 0 {
+        return 0
+    }
+    if state == 0 {
+        if idle_secs >= 30 { 1 } else { 0 }
+    } else if state == 1 {
+        if pending_episodes > 0 && idle_secs >= 60 { 2 } else { 1 }
+    } else if state == 2 {
+        3
+    } else if state == 3 {
+        4
+    } else if state == 4 {
+        5
+    } else if state == 5 {
+        6
+    } else {
+        1
+    }
+}
+
+@export("forkmind_pend_verify")
+pub fn forkmind_pend_verify(
+    draft_ids: [i32],
+    top1_ids: [i32],
+    r_vals: [f32],
+    c_vals: [f32],
+    tau_r: f32,
+    z0: f32,
+    lambda_z: f32,
+    tau_d: f32,
+    w_max: i32,
+) -> PendResult {
+    pend_verify_core(draft_ids, top1_ids, r_vals, c_vals, tau_r, z0, lambda_z, tau_d, w_max)
+}
+
+@export("forkmind_photon_plan")
+pub fn forkmind_photon_plan(
+    total_tokens: u32,
+    hot_window: u32,
+    available_kv_mb: u32,
+    kv_bytes_per_token: u32,
+) -> PhotonPlan {
+    photon_plan_core(total_tokens, hot_window, available_kv_mb, kv_bytes_per_token)
+}
+
+@export("forkmind_sleep_step")
+pub fn forkmind_sleep_step(state: u32, idle_secs: u32, user_active: u32, pending_episodes: u32) -> u32 {
+    sleep_step_core(state, idle_secs, user_active, pending_episodes)
+}
+
+test "pend_rescues_benign_mismatch" {
+    let draft: Vec<i32> = [10, 99, 30, 40, 50]
+    let top1: Vec<i32> = [10, 20, 30, 40, 50, 60]
+    let r: Vec<f32> = [0.0, 0.30, 0.0, 0.0, 0.0]
+    let c: Vec<f32> = [0.9, 0.50, 0.90, 0.90, 0.90]
+    let res = pend_verify_core(draft, top1, r, c, 0.85, 0.80, 0.60, 0.25, 4)
+    assert(res.accepted == 5)
+    assert(res.bonus_token == 60)
+    assert(res.rescued == 1)
+}
+
+test "pend_rejects_bad_mismatch_at_gate" {
+    let draft: Vec<i32> = [10, 99, 30, 40]
+    let top1: Vec<i32> = [10, 20, 30, 40, 50]
+    let r: Vec<f32> = [0.0, 0.95, 0.0, 0.0]
+    let c: Vec<f32> = [0.9, 0.90, 0.95, 0.95]
+    let res = pend_verify_core(draft, top1, r, c, 0.85, 0.80, 0.60, 0.25, 4)
+    assert(res.accepted == 1)
+    assert(res.bonus_token == 20)
+    assert(res.rescued == 0)
+}
+
+test "photon_compresses_long_context_for_256_agents" {
+    // 65536 tokens with 512 hot window -> huge compression ratio!
+    let plan = photon_plan_core(65536, 512, 32768, 4096)
+    assert(plan.l0_hot_tokens == 512)
+    assert(plan.compressed_kv_tokens < 4000)
+    assert(plan.max_concurrent_agents == 256)
+}
+
+test "sleep_controller_preempts_immediately" {
+    assert(sleep_step_core(0, 45, 0, 3) == 1)
+    assert(sleep_step_core(1, 90, 0, 3) == 2)
+    assert(sleep_step_core(5, 300, 1, 3) == 0)
+}

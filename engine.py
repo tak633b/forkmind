@@ -32,18 +32,34 @@ GLIMMER_LORA = "/Users/tak633b/projects/glimmer15-upgrade/runs/glimmer15_v4_mlx"
 DEFAULT_DRAFT_DIR = "/Users/tak633b/projects/glimmer15-upgrade/models/ja-dflash2-v2-bf16"
 DFLASH_REPO = "/Users/tak633b/projects/glimmer15-upgrade/dflash-repo"
 
-if os.path.isdir(DFLASH_REPO) and DFLASH_REPO not in sys.path:
-    sys.path.insert(0, DFLASH_REPO)
 try:
-    from dflash import model_mlx as dflash_mlx
+    import dflash_mlx as dflash_mlx
 except Exception:
-    dflash_mlx = None
+    if os.path.isdir(DFLASH_REPO) and DFLASH_REPO not in sys.path:
+        sys.path.insert(0, DFLASH_REPO)
+    try:
+        from dflash import model_mlx as dflash_mlx
+    except Exception:
+        dflash_mlx = None
 
 try:
     from engram import DEFAULT_ADAPTER_PATH as DEFAULT_ENGRAM_ADAPTER, ForkMindEngram
 except Exception:
     DEFAULT_ENGRAM_ADAPTER = Path("/Users/tak633b/projects/forkmind/adapters/qwen4_ple_glimmer15.safetensors")
     ForkMindEngram = None
+
+try:
+    from gradient_memory import GradientMemoryStore, default_gm_layers, resolve_model_components
+except Exception:
+    GradientMemoryStore = None
+    default_gm_layers = None
+    resolve_model_components = None
+
+try:
+    from omlx_kernels import apply_verify_kernels, verify_qmm_armed
+except Exception:
+    apply_verify_kernels = None
+    verify_qmm_armed = None
 
 from profiles import detect_model_profile
 
@@ -107,11 +123,14 @@ class ForkMindEngine:
         model_dir: str = GLIMMER_DIR,
         adapter_path: Optional[str] = GLIMMER_LORA,
         draft_model_dir: Optional[str] = None,
+        draft_block_size: Optional[int] = None,
+        dflash_adaptive: bool = False,
         engram_adapter_path: Optional[str] = None,
         cache_dir: Optional[str] = None,
         kv_bits: Optional[int] = None,
         kv_group_size: int = 64,
         cache_limit_gb: float = 4.0,
+        memory_dir: Optional[str] = None,
     ):
         mx.set_cache_limit(int(cache_limit_gb * 1024**3))
         t0 = time.perf_counter()
@@ -144,14 +163,19 @@ class ForkMindEngine:
         # Optional DFlash-2 Speculative Draft Model (auto-skipped if hidden_size mismatches target model)
         self.draft = None
         self.draft_hidden_tail = 128
+        self.dflash_adaptive = bool(dflash_adaptive)
+        self.verify_kernels_active = False
         if draft_model_dir and os.path.isdir(draft_model_dir) and dflash_mlx is not None:
             try:
-                draft_cand = self._load_dflash2(Path(draft_model_dir))
+                draft_cand = self._load_dflash2(Path(draft_model_dir), block_size=draft_block_size)
                 if self.profile.hidden_size == 0 or draft_cand.config.hidden_size == self.profile.hidden_size:
                     dflash_mlx._patch_model(self.model, draft_cand.config.target_layer_ids)
                     draft_cand.bind(self.model)
                     self.draft = draft_cand
-            except Exception:
+                    if apply_verify_kernels is not None:
+                        self.verify_kernels_active = bool(apply_verify_kernels(self.model, self.draft))
+            except Exception as _df_err:
+                print(f"[ForkMindEngine] DFlash-2 load skipped: {_df_err}", file=sys.stderr)
                 self.draft = None
 
         self.cartridges: dict[str, KVSnapshot] = {}
@@ -161,6 +185,9 @@ class ForkMindEngine:
         # Single-Flight barrier: prevents duplicate cold prefills of the same shared prefix
         self._sf_lock = threading.Lock()
         self._sf_inflight: dict[tuple[str, tuple[int, ...]], threading.Event] = {}
+        self.gpu_lock = threading.RLock()
+        self.gradient_memory: Optional[Any] = None
+        self.gm_path: Optional[Path] = None
         self.kv_bits = int(kv_bits) if kv_bits in (4, 8) else None
         self.kv_group_size = int(kv_group_size)
         self.cache_dir = Path(cache_dir) if cache_dir else None
@@ -182,13 +209,85 @@ class ForkMindEngine:
             "disk_cache_saves": 0,
             "dflash_cycles": 0,
             "dflash_accepted_tokens": 0,
+            "dflash_bypass_tokens": 0,
         }
+        if memory_dir:
+            self.init_gradient_memory(memory_dir)
         self.load_sec = time.perf_counter() - t0
 
+    def init_gradient_memory(self, memory_dir: str | Path) -> Optional[Any]:
+        """Configure `<memory_dir>/gradient_memory.safetensors`, auto-loading and installing inactive hooks if present."""
+        mem_d = Path(memory_dir)
+        mem_d.mkdir(parents=True, exist_ok=True)
+        self.gm_path = mem_d / "gradient_memory.safetensors"
+        if GradientMemoryStore is None:
+            return None
+        if self.gm_path.is_file():
+            with self.gpu_lock:
+                store = GradientMemoryStore.load(self.gm_path)
+                store.default_model = self.model
+                store.default_tok = self.tok
+                store.attach(self.model, eta=2.0, tau=0.72, enabled=False)
+                self.gradient_memory = store
+                return store
+        return self.gradient_memory
+
+    def consolidate_gradient_memory(self, docs: list[str]) -> dict[str, Any]:
+        """Index `docs` in one forward-backward pass under `self.gpu_lock` and persist to `self.gm_path`."""
+        if GradientMemoryStore is None:
+            return {"status": "unavailable", "reason": "gradient_memory module not loaded"}
+        clean_docs = [str(d).strip() for d in docs if str(d).strip()]
+        if not clean_docs:
+            return {"status": "skipped", "reason": "empty_docs"}
+        with self.gpu_lock:
+            if self.gradient_memory is None:
+                comps = resolve_model_components(self.model)
+                layers = default_gm_layers(comps["num_layers"])
+                self.gradient_memory = GradientMemoryStore(target_layers=layers, model=self.model, tok=self.tok)
+            meta = self.gradient_memory.index_documents(
+                clean_docs,
+                model=self.model,
+                tok=self.tok,
+                keep_attached=True,
+                verbose=False,
+            )
+            self.gradient_memory.attach(self.model, eta=2.0, tau=0.72, enabled=False)
+            if self.gm_path is not None:
+                self.gradient_memory.save(self.gm_path)
+            return {
+                "status": "ok",
+                **meta,
+                "gm_path": str(self.gm_path) if self.gm_path else None,
+            }
+
+    def should_activate_gradient_memory(self, query_text: Optional[str], mode: str = "mors") -> bool:
+        """Pure-CPU decision (<0.2 ms) on whether Gradient Memory hooks should activate for `query_text`."""
+        if self.gradient_memory is None or not self.gradient_memory.banks:
+            return False
+        m = (mode or "mors").strip().lower()
+        if m == "off":
+            return False
+        if m == "always":
+            return True
+        should, _ = self.gradient_memory.should_activate(query_text or "")
+        return should
+
+    def set_gradient_memory_active(self, query_text: Optional[str], mode: str = "mors") -> bool:
+        """Toggle installed Gradient Memory hooks cleanly per-request (`mors` | `always` | `off`)."""
+        if self.gradient_memory is None or not self.gradient_memory.banks:
+            return False
+        if not self.gradient_memory._attached_hooks:
+            self.gradient_memory.attach(self.model, eta=2.0, tau=0.72, enabled=False)
+        active = self.should_activate_gradient_memory(query_text, mode=mode)
+        self.gradient_memory.set_active(active)
+        return active
+
     def _engram_cache_tag(self) -> str:
-        if self.engram is None or self.engram.mode == "off":
-            return "off"
-        return str(self.engram.mode)
+        base = "off" if (self.engram is None or self.engram.mode == "off") else str(self.engram.mode)
+        gm = self.gradient_memory
+        if gm is not None and gm._attached_hooks and any(h._cfg.enabled for h in gm._attached_hooks.values()):
+            return f"{base}:gm1"
+        return base
 
     def _prefix_disk_paths(self, token_ids: list[int], engram_tag: Optional[str] = None) -> tuple[Path, Path]:
         etag = self._engram_cache_tag() if engram_tag is None else engram_tag
@@ -275,11 +374,12 @@ class ForkMindEngine:
             return None
 
     @staticmethod
-    def _load_dflash2(draft_dir: Path):
+    def _load_dflash2(draft_dir: Path, block_size: Optional[int] = None):
         cfg = json.loads((draft_dir / "config.json").read_text())
         df = cfg.get("dflash_config", {})
         rope = cfg.get("rope_parameters") or cfg.get("rope_scaling")
         layer_types = tuple(cfg.get("layer_types") or ["full_attention"] * cfg["num_hidden_layers"])
+        eff_block = int(block_size) if block_size is not None else int(df.get("block_size", 16))
         config = dflash_mlx.DFlashConfig(
             hidden_size=cfg["hidden_size"],
             num_hidden_layers=cfg["num_hidden_layers"],
@@ -291,7 +391,7 @@ class ForkMindEngine:
             rms_norm_eps=cfg["rms_norm_eps"],
             rope_theta=cfg.get("rope_theta", (rope or {}).get("rope_theta", 10000.0)),
             max_position_embeddings=cfg["max_position_embeddings"],
-            block_size=int(df.get("block_size", 16)),
+            block_size=eff_block,
             target_layer_ids=tuple(df["target_layer_ids"]),
             num_target_layers=cfg["num_target_layers"],
             mask_token_id=df["mask_token_id"],
@@ -314,15 +414,32 @@ class ForkMindEngine:
                 weights[f"{key}.weight"] = weights.pop(key)
         model = dflash_mlx.DFlash2DraftModel(config)
         model.eval()
-        model.load_weights(list(weights.items()))
-        # In-memory 4-bit quantization of draft Linear layers (keep candidate_selector intact):
-        # cuts draft propose latency by ~3x (18.9ms -> ~6.2ms) with zero acceptance-rate loss!
-        nn.quantize(
-            model,
-            group_size=64,
-            bits=4,
-            class_predicate=lambda p, m: isinstance(m, nn.Linear) and "candidate_selector" not in p,
-        )
+        qcfg = cfg.get("quantization") or cfg.get("quantization_config") or {}
+        q_bases = {k[:-7] for k in weights if k.endswith(".scales")}
+        if q_bases:
+            # Pre-quantized MLX DFlash-2 checkpoint (e.g. ja-dflash2-v2-mlx-4bit):
+            # quantize matching Linear modules BEFORE loading quantized weights.
+            gs = int(qcfg.get("group_size", 64))
+            bits = int(qcfg.get("bits", 4))
+            mode = str(qcfg.get("mode", "affine"))
+            nn.quantize(
+                model,
+                group_size=gs,
+                bits=bits,
+                mode=mode,
+                class_predicate=lambda p, m: isinstance(m, nn.Linear) and p in q_bases,
+            )
+            model.load_weights(list(weights.items()))
+        else:
+            model.load_weights(list(weights.items()))
+            # In-memory 4-bit quantization of BF16 draft Linear layers (keep candidate_selector intact):
+            # cuts draft propose latency by ~3x (18.9ms -> ~6.2ms) with zero acceptance-rate loss!
+            nn.quantize(
+                model,
+                group_size=64,
+                bits=4,
+                class_predicate=lambda p, m: isinstance(m, nn.Linear) and "candidate_selector" not in p,
+            )
         mx.eval(model.parameters())
         return model
 
@@ -591,20 +708,71 @@ class ForkMindEngine:
         draft_cache = draft.make_cache()
         hidden = snap.tail_hidden  # [1, L_tail, 5*H]
 
-        # MoE-aware Adaptive Block Size: start at 8 to minimize MoE expert union on casual prose,
-        # rapidly scale up to full block_size (16) on structured JSON / code / high-acceptance runs!
+        # MoE-aware Adaptive Block Size + Adaptive Auto-Bypass:
+        # start at min(8, block_size); if rolling tok/cycle < 2.4 (e.g. open-ended Japanese prose),
+        # temporarily bypass to Solo 1-token decode for 20 tokens, then probe DFlash-2 again!
         cur_bs = min(8, block_size)
         last_H = max(0.0, H_first)
+        recent_emits: list[int] = []
+        solo_cooldown = 0
         n = 1
         while n < max_tokens:
+            if solo_cooldown > 0:
+                # Zero-overhead Solo 1-token decode burst (keeps target hidden states synced!)
+                step_in = mx.array([[gen_ids[-1]]], dtype=mx.int32)
+                if self.engram is not None and self.engram.mode != "off":
+                    alpha_d = self.engram.alpha_for_entropy(last_H)
+                    if alpha_d > 0.0:
+                        self.engram.set_context(list(snap.tail_token_ids) + gen_ids[-8:], alpha=alpha_d, is_decode=True)
+                try:
+                    s_logits = self.model(step_in, cache=cache)[0, -1, :]
+                finally:
+                    if self.engram is not None:
+                        self.engram.clear_context()
+                s_hidden = mx.concatenate(self.model._hidden_states, axis=-1).astype(mx.bfloat16)
+                lg_s = s_logits.astype(mx.float32)
+                lse_s = mx.logsumexp(lg_s)
+                h_s_arr = mx.maximum(lse_s - mx.sum(mx.exp(lg_s - lse_s) * lg_s), 0.0)
+                if temperature <= 1e-5:
+                    nxt_arr = mx.argmax(lg_s)
+                    mx.eval(nxt_arr, h_s_arr, s_hidden)
+                    nxt = int(nxt_arr.item())
+                else:
+                    ps = mx.softmax(lg_s / temperature)
+                    mx.eval(ps, h_s_arr, s_hidden)
+                    p_np = np.maximum(np.array(ps, dtype=np.float64), 0.0)
+                    nxt = int(np.random.choice(len(p_np), p=p_np / p_np.sum()))
+                last_H = float(h_s_arr.item())
+                hidden = s_hidden
+                solo_cooldown -= 1
+                self.stats["dflash_bypass_tokens"] += 1
+                if nxt in self.eos_ids:
+                    break
+                gen_ids.append(nxt)
+                n += 1
+                cur_text = self.tok.decode(gen_ids, skip_special_tokens=True)
+                if cur_text.endswith("\ufffd"):
+                    delta = ""
+                else:
+                    delta = cur_text[len(prev_text) :]
+                    prev_text = cur_text
+                yield nxt, delta, last_H
+                continue
+
             bs = min(cur_bs, block_size, max_tokens - n + 1)
             if bs <= 1:
                 break
 
             block = mx.array([[gen_ids[-1]] + [mask_id] * (bs - 1)], dtype=mx.int32)
-            draft_tokens, draft_indices, draft_probs = draft.propose(
-                block, hidden, draft_cache, temperature, logits_start=1
-            )
+            if verify_qmm_armed is not None and self.verify_kernels_active:
+                with verify_qmm_armed(True):
+                    draft_tokens, draft_indices, draft_probs = draft.propose(
+                        block, hidden, draft_cache, temperature, logits_start=1
+                    )
+            else:
+                draft_tokens, draft_indices, draft_probs = draft.propose(
+                    block, hidden, draft_cache, temperature, logits_start=1
+                )
             mx.eval(draft_tokens)
 
             verify_input = mx.concatenate([mx.array([[gen_ids[-1]]], dtype=mx.int32), draft_tokens], axis=1)
@@ -614,7 +782,11 @@ class ForkMindEngine:
                     ctx_v = list(snap.tail_token_ids) + gen_ids[-8:] + draft_tokens[0].tolist()
                     self.engram.set_context(ctx_v, alpha=alpha_d, is_decode=True)
             try:
-                v_logits = self.model(verify_input, cache=cache)
+                if verify_qmm_armed is not None and self.verify_kernels_active:
+                    with verify_qmm_armed(True):
+                        v_logits = self.model(verify_input, cache=cache)
+                else:
+                    v_logits = self.model(verify_input, cache=cache)
             finally:
                 if self.engram is not None:
                     self.engram.clear_context()
@@ -632,7 +804,7 @@ class ForkMindEngine:
                 accepted = next((i for i in range(len(d_list)) if d_list[i] != t_list[i]), len(d_list))
                 bonus = t_list[accepted]
 
-            # Vectorized GPU Shannon entropy H(p_t) across all accepted positions (0.1ms on GPU!)
+            # Vectorized GPU Shannon entropy H(p_t) across ONLY accepted positions (not rejected rows!)
             acc_logits = v_logits[0, : accepted + 1, :].astype(mx.float32)
             acc_lse = mx.logsumexp(acc_logits, axis=-1, keepdims=True)
             acc_H_arr = mx.maximum(acc_lse[..., 0] - mx.sum(mx.exp(acc_logits - acc_lse) * acc_logits, axis=-1), 0.0)
@@ -642,20 +814,30 @@ class ForkMindEngine:
 
             d_list = draft_tokens[0].tolist()
             new_tokens = (d_list[:accepted] + [bonus])[: max_tokens - n]
+            emitted = len(new_tokens)
             self.stats["dflash_cycles"] += 1
-            self.stats["dflash_accepted_tokens"] += len(new_tokens)
+            self.stats["dflash_accepted_tokens"] += emitted
 
             # Trim rejected tokens from target KV cache
             trim_t = (bs - 1) - accepted
             if trim_t > 0:
                 dflash_mlx._trim_recent_cache(cache, trim_t)
-            # Adapt block size for next cycle based on realized acceptance
+            # Adapt block size & adaptive auto-bypass based on realized acceptance
             if accepted >= bs - 2:
                 cur_bs = block_size
             elif accepted >= 4:
                 cur_bs = min(block_size, max(cur_bs, 12))
             elif accepted <= 1:
-                cur_bs = 6
+                cur_bs = min(8, block_size)
+
+            if self.dflash_adaptive:
+                recent_emits.append(emitted)
+                if len(recent_emits) > 6:
+                    recent_emits.pop(0)
+                if len(recent_emits) == 6 and (sum(recent_emits) / 6.0) < 2.4:
+                    solo_cooldown = 20
+                    draft_cache = draft.make_cache()
+                    recent_emits.clear()
 
             # Keep only accepted hidden states for next draft cycle
             hidden = v_hidden[:, : accepted + 1, :]

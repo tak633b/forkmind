@@ -1,0 +1,24 @@
+ForkMind
+Copyright (c) 2026 ForkMind contributors
+
+This project includes code adapted from the following open-source projects:
+
+1. oMLX (https://github.com/jundot/omlx)
+   Copyright 2025-2026 oMLX contributors
+   Licensed under the Apache License, Version 2.0
+   Files: omlx_kernels/qwen35_verify_qmm.py, omlx_kernels/m1_verify_mma.py,
+          omlx_kernels/m1_verify_qmv.py, omlx_kernels/vocabulary.py,
+          omlx_kernels/gpu_timing.py
+
+2. MTPLX (https://github.com/youssofal/mtplx)
+   Copyright 2026 Youssof Altoukhi
+   Licensed under the Apache License, Version 2.0
+   ("Powered by MTPLX by Youssof Altoukhi", via omlx_kernels/qwen35_verify_qmm.py)
+
+3. mlx-dspark (https://github.com/ARahim3/mlx-dspark)
+   Copyright (c) 2026 erahim3
+   Licensed under the MIT License (via omlx_kernels/m1_verify_mma.py)
+
+4. z-lab/dflash (https://github.com/z-lab/dflash)
+   Copyright (c) 2026 Z Lab
+   Licensed under the MIT License (dflash_mlx.py)

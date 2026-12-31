@@ -277,6 +277,8 @@ python cli.py bench  --url http://127.0.0.1:18940
   - **`ForkMind Council`：`14/15 (93.3%)`**（**論理罠 `5/5`・難問数学 `5/5` でクラウドと同点**、平均 **`3.64 秒`** でクラウド `6.30 秒` の **1.73倍高速**・完全ローカル無制限）。
 - **全部入り1サーバー**：Batched DFlash-2（単一最大 `263 tok/s`・4並列 `118.3 tok/s`）、RAM＋SSD 永続 Prefix KV（再起動後 `48.5 ms`・`24.2×` 高速化）、52 MB ゼロコピー Engram、3段レスキュー（UDR→SearXNG→Peer）、OpenAI/Anthropic 両対応、`tools`/`json_schema`、`/v1/embeddings`、マルチモーダル画像入力、リアルタイム `/ui` ダッシュボードをすべて1プロセスで提供します。
 
+- **Gradient Memory ＋ MoRS 記憶注入（`gradient_memory.py`, `arXiv:2612.44519` 実装）**：`cli.py sleep`（`/v1/memory/sleep`）の `on_consolidate` フックで統合済み知識カードを **1回の forward-backward（約6秒）** で中間層 `mlp.down_proj` の局所勾配メモリ（`<memory_dir>/gradient_memory.safetensors`）へ自動索引化。重み更新ゼロ・プロンプト挿入ゼロで、事前学習外の最新事実 20問（EN+JA 言い換え）に対して `Qwen3.5-0.8B-8bit` は **`0/20 → 14/20 (70%)`**（NLL `4.636 → 2.193`）、`Muse-Glimmer-1.5-30B` は NLL **`4.292 → 2.316 (-1.976)`** を達成。MoRS 事前ゲート（`0.019 ms`）により無関係タスク（`FACTUAL_BENCH` 30問・`HARD_10`）のドリフトは **`0.000000`**・速度劣化もほぼゼロ（`-1.2%`）。
+
 ## License
 
 MIT License. See [LICENSE](LICENSE).

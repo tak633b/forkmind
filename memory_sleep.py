@@ -21,6 +21,8 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+from memory_safety import is_background_origin, scrub_secrets
+
 # MemKernel-inspired Trust Hierarchy: User/System > Tool > Assistant
 TRUST_RANK: dict[str, int] = {
     "system": 3,
@@ -87,6 +89,7 @@ class MemTSleepManager:
             "trust_blocks": 0,
             "evictions": 0,
             "topic_overwrites": 0,
+            "secrets_scrubbed": 0,
             "sleep_runs": 0,
             "recalls": 0,
             "last_sleep_ts": None,
@@ -141,12 +144,18 @@ class MemTSleepManager:
 
     def upsert_decision(self, topic: str, fact: str, role: str = "user") -> dict[str, Any]:
         """Instant O(1) topic-slot overwrite guarded by Trust Hierarchy (User > Tool > Assistant)."""
-        topic_k = (topic or "").strip()[:60]
-        fact_s = (fact or "").strip()
+        topic_k, n_topic_scrub = scrub_secrets((topic or "").strip()[:60])
+        fact_s, n_fact_scrub = scrub_secrets((fact or "").strip())
+        n_scrubbed = n_topic_scrub + n_fact_scrub
         if not topic_k or not fact_s:
+            if n_scrubbed:
+                with self._lock:
+                    self.stats["secrets_scrubbed"] += n_scrubbed
             return {"status": "ignored"}
         new_trust = trust_for_role(role)
         with self._lock:
+            if n_scrubbed:
+                self.stats["secrets_scrubbed"] += n_scrubbed
             for c in self.cards:
                 if str(c.get("topic", "")).strip().lower() == topic_k.lower():
                     cur_trust = int(c.get("trust", trust_for_role(str(c.get("role", "user")))))
@@ -179,23 +188,40 @@ class MemTSleepManager:
             self._save_state()
         return {"status": "inserted", "topic": topic_k, "trust": new_trust, "evicted": ev}
 
-    def add_episode(self, text: str, role: str = "user", tags: Optional[list[str]] = None, topic: Optional[str] = None) -> dict[str, Any]:
-        text = (text or "").strip()
+    def add_episode(
+        self,
+        text: str,
+        role: str = "user",
+        tags: Optional[list[str]] = None,
+        topic: Optional[str] = None,
+        origin: str = "user",
+    ) -> dict[str, Any]:
+        text, n_scrubbed = scrub_secrets((text or "").strip())
         if not text:
+            if n_scrubbed:
+                with self._lock:
+                    self.stats["secrets_scrubbed"] += n_scrubbed
             return {"added": False}
         if topic:
+            if n_scrubbed:
+                with self._lock:
+                    self.stats["secrets_scrubbed"] += n_scrubbed
             up = self.upsert_decision(topic=topic, fact=text, role=role)
             return {"added": up.get("status") in ("inserted", "overwritten"), **up}
+        origin_clean = (origin or "user").strip() or "user"
         ep = {
             "id": f"ep_{int(time.time() * 1000)}_{len(self.episodes)}",
             "ts": time.time(),
             "role": role,
+            "origin": origin_clean,
             "trust": trust_for_role(role),
             "text": text,
             "tags": list(tags or []),
             "consolidated": False,
         }
         with self._lock:
+            if n_scrubbed:
+                self.stats["secrets_scrubbed"] += n_scrubbed
             self.episodes.append(ep)
             with self.episodes_path.open("a", encoding="utf-8") as f:
                 f.write(json.dumps(ep, ensure_ascii=False) + "\n")
@@ -251,13 +277,16 @@ class MemTSleepManager:
         """Run Sleep consolidation over pending episodes -> deduplicated factual memory cards."""
         t0 = time.perf_counter()
         with self._lock:
-            pending = [e for e in self.episodes if not e.get("consolidated")]
+            unconsolidated = [e for e in self.episodes if not e.get("consolidated")]
+            pending = [e for e in unconsolidated if not is_background_origin(e.get("origin"))]
+            background_skipped = len(unconsolidated) - len(pending)
             existing_cards = list(self.cards)
 
         if not pending and not force:
             return {
                 "status": "skipped",
                 "reason": "no_pending_episodes",
+                "background_skipped": background_skipped,
                 "cards_total": len(existing_cards),
                 "elapsed_sec": 0.0,
             }
@@ -348,6 +377,7 @@ class MemTSleepManager:
             "status": "ok",
             "used_llm": used_llm,
             "episodes_consolidated": len(pending),
+            "background_skipped": background_skipped,
             "cards_total": len(self.cards),
             "elapsed_sec": round(time.perf_counter() - t0, 3),
         }

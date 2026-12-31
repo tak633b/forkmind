@@ -48,6 +48,7 @@ py-modules = [
     "server",
     "shared_prefix",
     "structured",
+    "think_check",
     "udr",
     "vision",
 ]

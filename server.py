@@ -37,7 +37,7 @@ from engine import DEFAULT_DRAFT_DIR, DEFAULT_ENGRAM_ADAPTER, ForkMindEngine, GL
 from harness import ForkMindHarness
 from memory_sleep import MemTSleepManager
 from profiles import clean_model_output, format_chat_with_boundary
-from rescue import KnowledgeRescue, PeerOracleClient, SearXNGClient
+from rescue import KnowledgeRescue, PeerOracleClient, SearXNGClient, validate_extra_body
 from structured import extract_and_validate_json, parse_tool_calls, prepare_messages_for_tools_and_schema
 from udr import ForkMindUDR, HybridKnowledgeIndex
 from vision import ForkMindVision, message_has_images
@@ -117,6 +117,9 @@ class ForkMindState:
         embed_model: Optional[str] = None,
         served_model_name: Optional[str] = None,
         max_batch_size: int = 8,
+        peer_extra_body: Optional[dict] = None,
+        council_judge_extra_body: Optional[dict] = None,
+        swarm_extra_body: Optional[dict] = None,
     ):
         self.engine = ForkMindEngine(
             model_dir=model_dir,
@@ -133,18 +136,18 @@ class ForkMindState:
         self.index = HybridKnowledgeIndex(self.docs)
         self.udr = ForkMindUDR(self.engine, self.index)
         self.search_client = SearXNGClient(search_url) if search_url else None
-        self.peer = PeerOracleClient(peer_url, model_id=peer_model, api_key=peer_api_key) if peer_url else None
+        self.peer = PeerOracleClient(peer_url, model_id=peer_model, api_key=peer_api_key, extra_body=peer_extra_body) if peer_url else None
         self.rescue = KnowledgeRescue(self.index, search_client=self.search_client, peer=self.peer)
         self.embedder = ForkMindEmbedder(model_path=embed_model)
         self.vision = ForkMindVision(model_dir=model_dir, profile=self.profile)
         self.scheduler = ContinuousBatchScheduler(self.engine, max_batch_size=max_batch_size)
         self.council_judge = (
-            PeerOracleClient(council_judge_url, model_id=council_judge_model, timeout_sec=60.0)
+            PeerOracleClient(council_judge_url, model_id=council_judge_model, timeout_sec=60.0, extra_body=council_judge_extra_body)
             if council_judge_url
             else self.peer
         )
         self.swarm_peer = (
-            PeerOracleClient(swarm_url, model_id=swarm_model, timeout_sec=90.0)
+            PeerOracleClient(swarm_url, model_id=swarm_model, timeout_sec=90.0, extra_body=swarm_extra_body)
             if swarm_url
             else None
         )
@@ -531,6 +534,11 @@ def make_handler(state: ForkMindState):
                 verify_script = body.get("verify_script")
                 preset = body.get("preset")
                 blackboard_rounds = int(body.get("blackboard_rounds", 1))
+                try:
+                    check_council_extra_bodies(body)
+                except ValueError as e:
+                    self._send_json(400, {"error": {"message": str(e), "type": "invalid_request_error"}})
+                    return
                 text, c_meta = state.council.solve(
                     messages=messages,
                     max_tokens=max_tokens,
@@ -543,6 +551,7 @@ def make_handler(state: ForkMindState):
                     preset=preset,
                     blackboard_rounds=blackboard_rounds,
                     priority=priority,
+                    judge_extra_body=body.get("judge_extra_body"),
                 )
                 comp_tokens = len(state.engine.tok.encode(text, add_special_tokens=False))
                 prompt_tokens = len(format_chat_with_boundary(state.engine.tok, state.profile, messages, enable_think=False)[0])
@@ -887,6 +896,13 @@ def make_handler(state: ForkMindState):
     return Handler
 
 
+def check_council_extra_bodies(body: dict) -> None:
+    """Reject a bad `judge_extra_body` / `peers[].extra_body` before any model is asked."""
+    validate_extra_body(body.get("judge_extra_body"))
+    for spec in body.get("peers") or []:
+        validate_extra_body(spec.get("extra_body"))
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="ForkMind v1.0 OpenAI-Compatible Monolithic MLX Inference Server")
     ap.add_argument("--host", default="127.0.0.1")
@@ -905,6 +921,11 @@ def main() -> None:
     ap.add_argument("--council-judge-model", default=None, help="Optional dedicated Judge model ID for forkmind-council")
     ap.add_argument("--swarm-url", default=None, help="Optional collaborative swarm peer URL (e.g. SmolSwarm-9B on llama-server --parallel 4)")
     ap.add_argument("--swarm-model", default=None, help="Optional swarm peer model ID")
+    for name in ("peer", "council-judge", "swarm"):
+        ap.add_argument(
+            f"--{name}-extra-body", type=json.loads, default=None, metavar="JSON",
+            help=f"Extra JSON fields sent with every --{name}-url request, e.g. '{{\"chat_template_kwargs\": {{\"enable_thinking\": false}}}}'",
+        )
     ap.add_argument("--search-url", default=None, help="Optional local SearXNG URL for Tier-1.5 live web search rescue")
     ap.add_argument("--cache-dir", default=None, help="Optional SSD directory for persistent Prefix KV Cache across restarts")
     ap.add_argument("--memory-dir", default=None, help="Directory for persistent MemT episodic memory & Sleep consolidated cards")
@@ -947,6 +968,8 @@ def main() -> None:
         search_url=args.search_url, cache_dir=args.cache_dir, memory_dir=args.memory_dir, kv_bits=args.kv_bits,
         embed_model=args.embed_model,
         served_model_name=args.served_model_name, max_batch_size=args.max_batch_size,
+        peer_extra_body=args.peer_extra_body, council_judge_extra_body=args.council_judge_extra_body,
+        swarm_extra_body=args.swarm_extra_body,
     )
     print(
         f"[ForkMind v1.0] Ready in {state.engine.load_sec:.2f}s | Model={state.served_model_name} "

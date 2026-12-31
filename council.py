@@ -10,7 +10,7 @@
 from __future__ import annotations
 
 import ast
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
 import os
 import re
 import subprocess
@@ -20,7 +20,9 @@ import time
 from typing import Any, Optional
 
 from profiles import clean_model_output, format_chat_with_boundary
-from rescue import PeerOracleClient
+from rescue import PeerOracleClient, failure_reason
+
+WORKER_WAIT_SEC = 70.0
 
 BRANCH_PROFILES = [
     ("direct", 0.0, "Solve the user's request directly, accurately, and concisely."),
@@ -184,6 +186,8 @@ class ForkMindCouncil:
             "council_blackboard_repairs": 0,
             "council_peer_judges": 0,
             "council_self_judges": 0,
+            "council_dropped_answers": 0,
+            "council_judge_failures": 0,
         }
 
     def _resolve_preset(
@@ -222,6 +226,34 @@ class ForkMindCouncil:
         preset: Optional[str] = None,
         blackboard_rounds: int = 1,
         priority: int = 5,
+        judge_extra_body: Optional[dict[str, Any]] = None,
+    ) -> tuple[str, dict[str, Any]]:
+        """Run the council. Answers that were asked for but not used are listed in `meta["dropped"]`
+        as `{"role", "reason", "sec"}`; a judge that gave no answer is described in `meta["judge_failure"]`."""
+        dropped: list[dict[str, Any]] = []
+        text, meta = self._solve(
+            messages, max_tokens, n_branches, judge_spec, judge_model, peers, verify_code, verify_script,
+            preset, blackboard_rounds, priority, judge_extra_body, dropped,
+        )
+        self.stats["council_dropped_answers"] += len(dropped)
+        meta["dropped"] = dropped
+        return text, meta
+
+    def _solve(
+        self,
+        messages: list[dict],
+        max_tokens: int,
+        n_branches: int,
+        judge_spec: str,
+        judge_model: Optional[str],
+        peers: Optional[list[dict[str, Any]]],
+        verify_code: bool,
+        verify_script: Optional[str],
+        preset: Optional[str],
+        blackboard_rounds: int,
+        priority: int,
+        judge_extra_body: Optional[dict[str, Any]],
+        dropped: list[dict[str, Any]],
     ) -> tuple[str, dict[str, Any]]:
         self.stats["council_runs"] += 1
         t0 = time.perf_counter()
@@ -326,6 +358,13 @@ class ForkMindCouncil:
         if local_n == 0 and not peer_list:
             local_n = 2
 
+        # Preset peers reuse the server's own clients, so they inherit those clients' extra request fields.
+        extra_by_endpoint = {
+            (c.base_url, c.model_id): c.extra_body
+            for c in (self.default_peer, self.reasoning_peer, self.swarm_peer)
+            if c is not None and c.extra_body
+        }
+
         # Stage 1: Launch local GPU branches (Batched DFlash-2) + external peer workers CONCURRENTLY!
         branch_queues = []
         for role_name, temp, hint in BRANCH_PROFILES[:local_n]:
@@ -361,16 +400,22 @@ class ForkMindCouncil:
                     p_msgs[0] = {"role": "system", "content": p_msgs[0]["content"] + "\n" + str(phint)}
                 else:
                     p_msgs.insert(0, {"role": "system", "content": str(phint)})
-            client = PeerOracleClient(url, model_id=mid, timeout_sec=90.0)
-            ans = client.query(p_msgs, max_tokens=pmax, temperature=ptemp, reasoning_effort=peff, think_budget=pbudget) or ""
+            extra = pspec.get("extra_body")
+            if extra is None and resolved_preset is not None:
+                extra = extra_by_endpoint.get((url, mid))
+            client = PeerOracleClient(url, model_id=mid, timeout_sec=90.0, extra_body=extra)
+            ans, why = client.query_with_reason(p_msgs, max_tokens=pmax, temperature=ptemp, reasoning_effort=peff, think_budget=pbudget)
+            ans = ans or ""
             return {
                 "role": f"peer:{pname}",
                 "text": ans,
+                "drop_reason": why,
                 "tokens": len(ans) // 4,
                 "py_syntax": _check_python_syntax(ans),
             }
 
         peer_futures = []
+        t_peers = time.perf_counter()
         pool = ThreadPoolExecutor(max_workers=max(1, len(peer_list))) if peer_list else None
         if pool is not None:
             for idx, pspec in enumerate(peer_list):
@@ -395,13 +440,20 @@ class ForkMindCouncil:
             })
 
         if pool is not None:
-            for fut in peer_futures:
+            for idx, fut in enumerate(peer_futures):
+                pspec = peer_list[idx]
+                role = f"peer:{pspec.get('name') or pspec.get('model') or f'peer{idx+1}'}"
                 try:
-                    cand = fut.result(timeout=70.0)
+                    cand = fut.result(timeout=WORKER_WAIT_SEC)
+                    why = cand.pop("drop_reason", None) or "empty"
                     if cand["text"]:
                         candidates.append(cand)
-                except Exception:
-                    pass
+                        continue
+                except FutureTimeoutError:
+                    why = "timeout"
+                except Exception as e:
+                    why = failure_reason(e)
+                dropped.append({"role": role, "reason": why, "sec": round(time.perf_counter() - t_peers, 1)})
             pool.shutdown(wait=False)
 
         if not candidates:
@@ -480,14 +532,16 @@ class ForkMindCouncil:
 
                     def _run_r2(item):
                         rname, client, reff, rtemp = item
-                        ans = client.query(
+                        t_r2 = time.perf_counter()
+                        ans, why = client.query_with_reason(
                             r2_msgs,
                             max_tokens=max(max_tokens, 1024),
                             temperature=rtemp,
                             reasoning_effort=reff,
                             think_budget=2560,
-                        ) or ""
+                        )
                         if not ans:
+                            dropped.append({"role": f"r{rnd}_{rname}", "reason": why or "empty", "sec": round(time.perf_counter() - t_r2, 1)})
                             return None
                         vp, vmsg = _verify_python_candidate(ans, verify_script=verify_script)
                         return {
@@ -544,18 +598,26 @@ class ForkMindCouncil:
         judge_msgs = build_judge_messages(messages, candidates)
         final_ans: Optional[str] = None
         judge_used = "self"
+        judge_failure: Optional[dict[str, Any]] = None
 
         if spec.startswith(("http://", "https://")):
-            custom_peer = PeerOracleClient(spec, model_id=judge_model, timeout_sec=60.0)
-            final_ans = custom_peer.query(judge_msgs, max_tokens=max(max_tokens, 512), temperature=0.0, reasoning_effort="low")
+            custom_peer = PeerOracleClient(spec, model_id=judge_model, timeout_sec=60.0, extra_body=judge_extra_body)
+            final_ans, why = custom_peer.query_with_reason(judge_msgs, max_tokens=max(max_tokens, 512), temperature=0.0, reasoning_effort="low")
             if final_ans:
                 judge_used = f"custom:{custom_peer.model_id}"
                 self.stats["council_peer_judges"] += 1
+            else:
+                judge_failure = {"judge": f"custom:{custom_peer.model_id}", "reason": why}
         elif spec == "peer" and self.default_peer is not None:
-            final_ans = self.default_peer.query(judge_msgs, max_tokens=max(max_tokens, 512), temperature=0.0, reasoning_effort="low")
+            final_ans, why = self.default_peer.query_with_reason(judge_msgs, max_tokens=max(max_tokens, 512), temperature=0.0, reasoning_effort="low")
             if final_ans:
                 judge_used = f"peer:{self.default_peer.model_id}"
                 self.stats["council_peer_judges"] += 1
+            else:
+                judge_failure = {"judge": f"peer:{self.default_peer.model_id}", "reason": why}
+        if judge_failure is not None:
+            judge_failure["sec"] = round(time.perf_counter() - t_j0, 1)
+            self.stats["council_judge_failures"] += 1
 
         if not final_ans:
             # Self-Judge via primary ForkMind engine
@@ -582,6 +644,7 @@ class ForkMindCouncil:
 
         t_stage2 = round(time.perf_counter() - t_j0, 3)
         return final_ans or candidates[0]["text"], {
+            **({"judge_failure": judge_failure} if judge_failure else {}),
             "mode": "forkmind-council",
             "preset": resolved_preset,
             "branches": len(candidates),

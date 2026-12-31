@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import re
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from typing import Optional, Sequence
@@ -35,6 +36,36 @@ def has_repetition_loop(token_ids: Sequence[int], ngram: int = 4, min_repeats: i
     return False
 
 
+RESERVED_BODY_KEYS = frozenset({"model", "messages", "stream"})
+
+
+def validate_extra_body(extra_body: Optional[dict]) -> dict:
+    """Extra request fields for one endpoint, e.g. `{"chat_template_kwargs": {"enable_thinking": false}}`."""
+    if extra_body is None:
+        return {}
+    if not isinstance(extra_body, dict):
+        raise ValueError(f"extra_body must be a JSON object, got {type(extra_body).__name__}")
+    clash = RESERVED_BODY_KEYS & extra_body.keys()
+    if clash:
+        raise ValueError(f"extra_body must not set {sorted(clash)}")
+    return dict(extra_body)
+
+
+def failure_reason(exc: BaseException) -> str:
+    """Short, stable label for why a peer request failed (no URLs or paths, so it is safe to log)."""
+    if isinstance(exc, urllib.error.HTTPError):
+        return f"http_{exc.code}"
+    if isinstance(exc, TimeoutError):
+        return "timeout"
+    if isinstance(exc, urllib.error.URLError):
+        return "timeout" if isinstance(exc.reason, TimeoutError) else "connection_error"
+    if isinstance(exc, OSError):
+        return "connection_error"
+    if isinstance(exc, (ValueError, KeyError, IndexError, TypeError)):
+        return "bad_response"
+    return f"error:{type(exc).__name__}"
+
+
 class PeerOracleClient:
     """Generic OpenAI-compatible HTTP client for optional peer-model escalation."""
 
@@ -44,7 +75,9 @@ class PeerOracleClient:
         model_id: Optional[str] = None,
         api_key: str = "",
         timeout_sec: float = 25.0,
+        extra_body: Optional[dict] = None,
     ):
+        self.extra_body = validate_extra_body(extra_body)
         self.base_url = base_url.rstrip("/")
         if not self.base_url.endswith("/v1"):
             self.base_url += "/v1"
@@ -99,6 +132,21 @@ class PeerOracleClient:
         reasoning_effort: str = "none",
         think_budget: int = 2560,
     ) -> Optional[str]:
+        return self.query_with_reason(messages, max_tokens, temperature, reasoning_effort, think_budget)[0]
+
+    def query_with_reason(
+        self,
+        messages: list[dict],
+        max_tokens: int = 384,
+        temperature: float = 0.0,
+        reasoning_effort: str = "none",
+        think_budget: int = 2560,
+    ) -> tuple[Optional[str], Optional[str]]:
+        """Like `query`, but returns `(answer, None)` or `(None, reason)`.
+
+        Reasons: `timeout`, `thinking_only` (reasoning but no answer), `empty`, `http_<code>`,
+        `connection_error`, `bad_response`.
+        """
         eff = (reasoning_effort or "none").strip().lower()
         req_effort = "high" if eff == "auto" else eff
         if req_effort == "high":
@@ -114,12 +162,13 @@ class PeerOracleClient:
         }
         if req_effort == "high":
             payload["thinking_token_budget"] = int(think_budget)
+        payload.update(self.extra_body)
         try:
             obj = self._post_chat(payload)
             msg = obj["choices"][0]["message"]
             cleaned = self._clean_peer_text(msg.get("content") or "")
             if cleaned:
-                return cleaned
+                return cleaned, None
             # Think-Budget Capping Rescue: if reasoning_effort="high"/"auto" exhausted max_tokens inside <think>,
             # feed the reasoning tail into a fast low-effort finalization pass so output is NEVER empty!
             reasoning = (msg.get("reasoning_content") or "").strip()
@@ -141,11 +190,13 @@ class PeerOracleClient:
                     "max_tokens": max(int(max_tokens), 768),
                     "temperature": 0.0,
                     "reasoning_effort": "low",
+                    **self.extra_body,
                 })
-                return self._clean_peer_text(obj2["choices"][0]["message"].get("content") or "")
-            return None
-        except Exception:
-            return None
+                final = self._clean_peer_text(obj2["choices"][0]["message"].get("content") or "")
+                return final, None if final else "thinking_only"
+            return None, "empty"
+        except Exception as e:
+            return None, failure_reason(e)
 
 
 class SearXNGClient:

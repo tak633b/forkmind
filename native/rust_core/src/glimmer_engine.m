@@ -125,7 +125,7 @@ void *fm_glimmer_create(
         m->p_srms = g_load_pso(dev, lib, @"forkmind_scaleless_rmsnorm_bf16");
         m->p_crms = g_load_pso(dev, lib, @"forkmind_centered_rmsnorm_bf16");
         m->p_rms  = g_load_pso(dev, lib, @"forkmind_rmsnorm_bf16");
-        m->p_q4   = g_load_pso(dev, lib, @"forkmind_q4_gemv_bf16");
+        m->p_q4   = g_load_pso(dev, lib, @"forkmind_q4_gemv_bf16_vec4");
         m->p_rope = g_load_pso(dev, lib, @"forkmind_rope_bf16");
         m->p_kvw  = g_load_pso(dev, lib, @"forkmind_kv_write_bf16");
         m->p_gqa  = g_load_pso(dev, lib, @"forkmind_gqa_decode_bf16");
@@ -255,7 +255,7 @@ static inline void enc_q4(
     [enc setBuffer:lin->b offset:0 atIndex:3];
     [enc setBuffer:y offset:0 atIndex:4];
     [enc setBytes:&qp length:sizeof(qp) atIndex:5];
-    [enc dispatchThreadgroups:MTLSizeMake((N + 3) / 4, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    [enc dispatchThreadgroups:MTLSizeMake((N + 7) / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 }
 
 // Execute ONE full 52-layer token forward pass in ONE Metal CommandBuffer.

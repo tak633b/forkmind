@@ -970,3 +970,89 @@ kernel void forkmind_argmax_bf16(
         if (lane == 0) out_ids[0] = int32_t(best_i);
     }
 }
+
+// ---------------------------------------------------------------------------
+// 13. Turbo 128-bit Vectorized BF16 Q4 GEMV (M=1, 2 cols/simdgroup = 8 cols/TG)
+//     Saturates Apple Silicon memory bandwidth on real BF16 Muse-Glimmer-1.5 weights!
+//     Requires K % 32 == 0 and group_size == 64 (holds for all Glimmer 6656/4096/19968).
+// ---------------------------------------------------------------------------
+kernel void forkmind_q4_gemv_bf16_vec4(
+    device const bfloat4* x       [[buffer(0)]],  // [K/4]
+    device const uint4*   w_q     [[buffer(1)]],  // [N, K/32]
+    device const bfloat*  scales  [[buffer(2)]],  // [N, K/64]
+    device const bfloat*  biases  [[buffer(3)]],  // [N, K/64]
+    device bfloat*        y       [[buffer(4)]],  // [N]
+    constant QmmParams&   p       [[buffer(5)]],
+    uint                  gid_x   [[threadgroup_position_in_grid]],
+    uint                  sg_id   [[simdgroup_index_in_threadgroup]],
+    uint                  lane    [[thread_index_in_simdgroup]]
+) {
+    uint n0 = gid_x * 8 + sg_id * 2;
+    if (n0 >= p.N) return;
+    bool has_n1 = (n0 + 1) < p.N;
+
+    uint k_u4  = p.K >> 5;  // K / 32
+    uint k_grp = p.K >> 6;  // K / 64
+
+    device const uint4*  w0_row = w_q + (size_t)n0 * k_u4;
+    device const bfloat* s0_row = scales + (size_t)n0 * k_grp;
+    device const bfloat* b0_row = biases + (size_t)n0 * k_grp;
+
+    device const uint4*  w1_row = has_n1 ? (w_q + (size_t)(n0 + 1) * k_u4) : w0_row;
+    device const bfloat* s1_row = has_n1 ? (scales + (size_t)(n0 + 1) * k_grp) : s0_row;
+    device const bfloat* b1_row = has_n1 ? (biases + (size_t)(n0 + 1) * k_grp) : b0_row;
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+
+    for (uint idx = lane; idx < k_u4; idx += 32) {
+        uint g_idx = idx >> 1;
+        uint4 pk0 = w0_row[idx];
+        float sc0 = float(s0_row[g_idx]);
+        float bi0 = float(b0_row[g_idx]);
+
+        uint4 pk1 = has_n1 ? w1_row[idx] : uint4(0);
+        float sc1 = has_n1 ? float(s1_row[g_idx]) : 0.0f;
+        float bi1 = has_n1 ? float(b1_row[g_idx]) : 0.0f;
+
+        device const bfloat4* xm = x + (idx << 3); // 8 x bfloat4 = 32 elements
+        float sum0 = 0.0f;
+        float sum1 = 0.0f;
+        float xsum = 0.0f;
+
+        #pragma clang loop unroll(full)
+        for (uint w = 0; w < 4; ++w) {
+            uint32_t v0 = pk0[w];
+            uint32_t v1 = pk1[w];
+            float4 xa = float4(xm[w * 2]);
+            float4 xb = float4(xm[w * 2 + 1]);
+            xsum += (xa.x + xa.y + xa.z + xa.w) + (xb.x + xb.y + xb.z + xb.w);
+
+            float4 q0a = float4(float((v0 >>  0) & 0xFu), float((v0 >>  4) & 0xFu),
+                                float((v0 >>  8) & 0xFu), float((v0 >> 12) & 0xFu));
+            float4 q0b = float4(float((v0 >> 16) & 0xFu), float((v0 >> 20) & 0xFu),
+                                float((v0 >> 24) & 0xFu), float((v0 >> 28) & 0xFu));
+            sum0 += dot(xa, q0a) + dot(xb, q0b);
+
+            if (has_n1) {
+                float4 q1a = float4(float((v1 >>  0) & 0xFu), float((v1 >>  4) & 0xFu),
+                                    float((v1 >>  8) & 0xFu), float((v1 >> 12) & 0xFu));
+                float4 q1b = float4(float((v1 >> 16) & 0xFu), float((v1 >> 20) & 0xFu),
+                                    float((v1 >> 24) & 0xFu), float((v1 >> 28) & 0xFu));
+                sum1 += dot(xa, q1a) + dot(xb, q1b);
+            }
+        }
+
+        acc0 += fma(sc0, sum0, bi0 * xsum);
+        if (has_n1) {
+            acc1 += fma(sc1, sum1, bi1 * xsum);
+        }
+    }
+
+    float r0 = simd_sum(acc0);
+    float r1 = has_n1 ? simd_sum(acc1) : 0.0f;
+    if (lane == 0) {
+        y[n0] = bfloat(r0);
+        if (has_n1) y[n0 + 1] = bfloat(r1);
+    }
+}

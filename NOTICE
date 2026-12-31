@@ -8,7 +8,10 @@ This project includes code adapted from the following open-source projects:
    Licensed under the Apache License, Version 2.0
    Files: omlx_kernels/qwen35_verify_qmm.py, omlx_kernels/m1_verify_mma.py,
           omlx_kernels/m1_verify_qmv.py, omlx_kernels/vocabulary.py,
-          omlx_kernels/gpu_timing.py
+          omlx_kernels/gpu_timing.py, omlx_kernels/nax_skinny_qmm.py,
+          omlx_kernels/nax_tiles.py, omlx_kernels/matrix_rows_qmm.py,
+          omlx_kernels/row_table_qmm.py, omlx_kernels/fragments.py,
+          omlx_kernels/launch.py
 
 2. MTPLX (https://github.com/youssofal/mtplx)
    Copyright 2026 Youssof Altoukhi

@@ -85,7 +85,7 @@ from functools import wraps
 import mlx.core as mx
 import mlx.nn as nn
 
-from omlx_kernels.hardware_shim import matrix_rows_qmm, nax_skinny_qmm, row_table_qmm
+from omlx_kernels import matrix_rows_qmm, nax_skinny_qmm, row_table_qmm
 from omlx_kernels.hardware_shim import is_nax_available
 from omlx_kernels.gpu_timing import faster_on_this_gpu
 

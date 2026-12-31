@@ -39,7 +39,7 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
-from omlx_kernels.hardware_shim import matrix_rows_qmm
+from omlx_kernels import matrix_rows_qmm
 
 logger = logging.getLogger(__name__)
 

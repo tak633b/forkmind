@@ -7,6 +7,7 @@
 """
 from __future__ import annotations
 
+import contextlib
 import copy
 import hashlib
 import json
@@ -146,10 +147,29 @@ class ForkMindEngine:
         kv_group_size: int = 64,
         cache_limit_gb: float = 4.0,
         memory_dir: Optional[str] = None,
+        language_only: bool = True,
     ):
-        mx.set_cache_limit(int(cache_limit_gb * 1024**3))
+        try:
+            _dev = mx.device_info() if hasattr(mx, "device_info") else mx.metal.device_info()
+            self.total_ram_gb = float(_dev.get("memory_size", 0)) / (1024**3)
+        except Exception:
+            self.total_ram_gb = 0.0
+        self.low_memory_mode = 0.0 < self.total_ram_gb <= 18.0
+        eff_cache_limit_gb = min(cache_limit_gb, 0.5) if (self.low_memory_mode and cache_limit_gb >= 4.0) else cache_limit_gb
+        mx.set_cache_limit(int(eff_cache_limit_gb * 1024**3))
         t0 = time.perf_counter()
         self.model, self.tok = mlx_lm.load(model_dir, adapter_path=adapter_path)
+        if language_only:
+            freed_mm = []
+            for _attr in ("vision_tower", "multi_modal_projector", "audio_tower", "embed_vision"):
+                if hasattr(self.model, _attr) and getattr(self.model, _attr) is not None:
+                    setattr(self.model, _attr, None)
+                    freed_mm.append(_attr)
+            if freed_mm:
+                mx.clear_cache()
+            self.stripped_multimodal = freed_mm
+        else:
+            self.stripped_multimodal = []
         # In-memory LoRA fusion: eliminates per-layer LoRA Python/matmul overhead (~35% faster verify & decode!)
         fused = []
         for name, mod in self.model.named_modules():
@@ -192,7 +212,7 @@ class ForkMindEngine:
                     self.draft = draft_cand
                     if apply_verify_kernels is not None:
                         self.verify_kernels_active = bool(apply_verify_kernels(self.model, self.draft))
-                    if DraftVocabulary is not None:
+                    if DraftVocabulary is not None and not self.low_memory_mode:
                         try:
                             dv = DraftVocabulary.build(self.draft.lm_head, self.tok)
                             if dv is not None:
@@ -207,14 +227,17 @@ class ForkMindEngine:
         self.cartridges: dict[str, KVSnapshot] = {}
         # Cross-request LRU Prefix KV Cache: maps (engram_tag, tuple(token_ids)) -> KVSnapshot
         self.prefix_cache: OrderedDict[tuple[str, tuple[int, ...]], KVSnapshot] = OrderedDict()
-        self.max_prefix_entries = 64
+        self.max_prefix_entries = 8 if self.low_memory_mode else 64
         # Single-Flight barrier: prevents duplicate cold prefills of the same shared prefix
         self._sf_lock = threading.Lock()
         self._sf_inflight: dict[tuple[str, tuple[int, ...]], threading.Event] = {}
         self.gpu_lock = threading.RLock()
         self.gradient_memory: Optional[Any] = None
         self.gm_path: Optional[Path] = None
-        self.kv_bits = int(kv_bits) if kv_bits in (4, 8) else None
+        if kv_bits is None and self.low_memory_mode:
+            self.kv_bits: Optional[int] = 4
+        else:
+            self.kv_bits = int(kv_bits) if kv_bits in (4, 8) else None
         self.kv_group_size = int(kv_group_size)
         self.cache_dir = Path(cache_dir) if cache_dir else None
         if self.cache_dir is not None:
@@ -703,6 +726,7 @@ class ForkMindEngine:
         top_p: float = 0.95,
         verify_mode: Optional[str] = None,
         stream_text: bool = True,
+        compute_entropy: bool = True,
     ) -> Iterator[tuple[int, str, float]]:
         """100% lossless (strict) or PEND concurrent (pend) DFlash-2 speculative streaming on Forkable KV."""
         draft = self.draft
@@ -715,13 +739,17 @@ class ForkMindEngine:
             and pend_verify_from_stats is not None
         )
         engram_active = self.engram is not None and self.engram.mode != "off"
+        need_full_entropy = bool(compute_entropy) or engram_active
         cache, logits = snap.fork()
         self.stats["total_forks"] += 1
 
         # First token from prefill logits
         lg_f32 = logits.astype(mx.float32)
-        lse = mx.logsumexp(lg_f32)
-        H_first = float((lse - mx.sum(mx.exp(lg_f32 - lse) * lg_f32)).item())
+        if need_full_entropy:
+            lse = mx.logsumexp(lg_f32)
+            H_first = float((lse - mx.sum(mx.exp(lg_f32 - lse) * lg_f32)).item())
+        else:
+            H_first = 0.0
         if temperature <= 1e-5:
             tok0 = int(mx.argmax(lg_f32).item())
         else:
@@ -750,7 +778,7 @@ class ForkMindEngine:
         hidden = snap.tail_hidden  # [1, L_tail, 5*H]
 
         # MoE-aware Adaptive Block Size + Adaptive Auto-Bypass:
-        cur_bs = min(8, block_size)
+        cur_bs = min(8, block_size) if self.dflash_adaptive else block_size
         last_H = max(0.0, H_first)
         recent_emits: list[int] = []
         solo_cooldown = 0
@@ -771,18 +799,19 @@ class ForkMindEngine:
                             self.engram.clear_context()
                     s_hidden = mx.concatenate(self.model._hidden_states, axis=-1).astype(mx.bfloat16)
                     lg_s = s_logits.astype(mx.float32)
-                    lse_s = mx.logsumexp(lg_s)
-                    h_s_arr = mx.maximum(lse_s - mx.sum(mx.exp(lg_s - lse_s) * lg_s), 0.0)
+                    if need_full_entropy:
+                        lse_s = mx.logsumexp(lg_s)
+                        h_s_arr = mx.maximum(lse_s - mx.sum(mx.exp(lg_s - lse_s) * lg_s), 0.0)
                     if temperature <= 1e-5:
                         nxt_arr = mx.argmax(lg_s)
-                        mx.eval(nxt_arr, h_s_arr, s_hidden)
+                        mx.eval(nxt_arr, h_s_arr, s_hidden) if need_full_entropy else mx.eval(nxt_arr, s_hidden)
                         nxt = int(nxt_arr.item())
                     else:
                         ps = mx.softmax(lg_s / temperature)
-                        mx.eval(ps, h_s_arr, s_hidden)
+                        mx.eval(ps, h_s_arr, s_hidden) if need_full_entropy else mx.eval(ps, s_hidden)
                         p_np = np.maximum(np.array(ps, dtype=np.float64), 0.0)
                         nxt = int(np.random.choice(len(p_np), p=p_np / p_np.sum()))
-                    last_H = float(h_s_arr.item())
+                    last_H = float(h_s_arr.item()) if need_full_entropy else 0.0
                     hidden = s_hidden
                     solo_cooldown -= 1
                     self.stats["dflash_bypass_tokens"] += 1
@@ -845,33 +874,50 @@ class ForkMindEngine:
                             self.engram.clear_context()
                     v_hidden = mx.concatenate(self.model._hidden_states, axis=-1).astype(mx.bfloat16)
 
-                    v_f32 = v_logits[0].astype(mx.float32)
-                    v_lse = mx.logsumexp(v_f32, axis=-1, keepdims=True)
-                    all_H_arr = mx.maximum(v_lse[..., 0] - mx.sum(mx.exp(v_f32 - v_lse) * v_f32, axis=-1), 0.0)
+                    if need_full_entropy:
+                        v_f32 = v_logits[0].astype(mx.float32)
+                        v_lse = mx.logsumexp(v_f32, axis=-1, keepdims=True)
+                        all_H_arr = mx.maximum(v_lse[..., 0] - mx.sum(mx.exp(v_f32 - v_lse) * v_f32, axis=-1), 0.0)
 
+                    c_vals_list = None
                     if temperature > 1e-5:
                         target_probs = dflash_mlx._sampling_probs(v_logits, temperature, top_p, 0)
-                        mx.eval(draft_tokens, target_probs, v_hidden, all_H_arr)
+                        if need_full_entropy:
+                            mx.eval(draft_tokens, target_probs, v_hidden, all_H_arr)
+                        else:
+                            mx.eval(draft_tokens, target_probs, v_hidden)
                         accepted, bonus = dflash_mlx._rejection_sample(draft_tokens, target_probs, draft_probs, draft_indices)
                     elif use_pend:
                         top1_ids, r_vals, c_vals = extract_pend_stats_mlx(v_logits, draft_tokens)
-                        mx.eval(draft_tokens, top1_ids, r_vals, c_vals, v_hidden, all_H_arr)
+                        if need_full_entropy:
+                            mx.eval(draft_tokens, top1_ids, r_vals, c_vals, v_hidden, all_H_arr)
+                        else:
+                            mx.eval(draft_tokens, top1_ids, r_vals, c_vals, v_hidden)
                         d_list = draft_tokens[0].tolist()
                         t_list = top1_ids.tolist()
+                        c_vals_list = c_vals.tolist()
                         accepted, bonus, p_st = pend_verify_from_stats(
-                            d_list, t_list, r_vals.tolist(), c_vals.tolist(), self.pend_config
+                            d_list, t_list, r_vals.tolist(), c_vals_list, self.pend_config
                         )
                         self.stats["pend_rescued_mismatches"] += p_st["pend_rescued_mismatches"]
                         self.stats["pend_concurrent_spans"] += p_st["pend_concurrent_spans"]
                     else:
                         target_tokens = mx.argmax(v_logits, axis=-1)
-                        mx.eval(draft_tokens, target_tokens, v_hidden, all_H_arr)
+                        if need_full_entropy:
+                            mx.eval(draft_tokens, target_tokens, v_hidden, all_H_arr)
+                        else:
+                            mx.eval(draft_tokens, target_tokens, v_hidden)
                         d_list = draft_tokens[0].tolist()
                         t_list = target_tokens[0].tolist()
                         accepted = next((i for i in range(len(d_list)) if d_list[i] != t_list[i]), len(d_list))
                         bonus = t_list[accepted]
 
-                    acc_H_list = all_H_arr.tolist()[: accepted + 1]
+                    if need_full_entropy:
+                        acc_H_list = all_H_arr.tolist()[: accepted + 1]
+                    elif c_vals_list is not None:
+                        acc_H_list = [max(0.0, 1.0 - float(c)) for c in c_vals_list[: accepted + 1]]
+                    else:
+                        acc_H_list = [0.0] * (accepted + 1)
                     last_H = float(acc_H_list[-1]) if acc_H_list else 0.0
 
                     d_list = draft_tokens[0].tolist()
@@ -885,14 +931,13 @@ class ForkMindEngine:
                     if trim_t > 0:
                         dflash_mlx._trim_recent_cache(cache, trim_t)
                     # Adapt block size & adaptive auto-bypass based on realized acceptance
-                    if accepted >= bs - 2:
-                        cur_bs = block_size
-                    elif accepted >= 4:
-                        cur_bs = min(block_size, max(cur_bs, 12))
-                    elif accepted <= 1:
-                        cur_bs = min(8, block_size)
-
                     if self.dflash_adaptive:
+                        if accepted >= bs - 2:
+                            cur_bs = block_size
+                        elif accepted >= 4:
+                            cur_bs = min(block_size, max(cur_bs, 12))
+                        elif accepted <= 1:
+                            cur_bs = min(8, block_size)
                         recent_emits.append(emitted)
                         if len(recent_emits) > 6:
                             recent_emits.pop(0)
@@ -905,6 +950,7 @@ class ForkMindEngine:
                     hidden = v_hidden[:, : accepted + 1, :]
 
                 # Stream every accepted token live with exact per-token GPU entropy!
+                prev_n = n
                 stop_hit = False
                 for idx_t, t in enumerate(new_tokens):
                     if t in self.eos_ids:
@@ -923,6 +969,8 @@ class ForkMindEngine:
                         delta = ""
                     h_t = float(acc_H_list[idx_t]) if idx_t < len(acc_H_list) else 0.0
                     yield t, delta, h_t
+                if self.low_memory_mode and (n // 128) > (prev_n // 128):
+                    mx.clear_cache()
                 if stop_hit:
                     break
 
@@ -1048,6 +1096,7 @@ class ForkMindEngine:
         seed: Optional[int] = None,
         return_cache: bool = False,
         verify_mode: Optional[str] = None,
+        compute_entropy: bool = True,
     ) -> GenerateResult:
         """Fork `snap` (0ms re-prefill), optionally append a short suffix (e.g. Think tag or
         1-line negative constraint), and decode while recording exact GPU Shannon entropy H(p_t).
@@ -1066,7 +1115,13 @@ class ForkMindEngine:
             gen_ids = []
             entropies = []
             for tid, _, h_f in self._decode_stream_dflash2(
-                snap, max_tokens=max_tokens, temperature=temperature, top_p=top_p, verify_mode=verify_mode, stream_text=False
+                snap,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                top_p=top_p,
+                verify_mode=verify_mode,
+                stream_text=False,
+                compute_entropy=compute_entropy,
             ):
                 gen_ids.append(tid)
                 entropies.append(h_f)
@@ -1106,18 +1161,19 @@ class ForkMindEngine:
         for _ in range(max_tokens):
             # Exact Shannon entropy H(p) = logsumexp(z) - sum(p * z) directly on GPU logits
             lg_f32 = logits.astype(mx.float32)
-            lse = mx.logsumexp(lg_f32)
-            probs = mx.exp(lg_f32 - lse)
-            H_val = lse - mx.sum(probs * lg_f32)
+            if compute_entropy:
+                lse = mx.logsumexp(lg_f32)
+                probs = mx.exp(lg_f32 - lse)
+                H_val = lse - mx.sum(probs * lg_f32)
 
             if temperature <= 1e-5:
                 nxt_mx = mx.argmax(lg_f32)
-                mx.eval(nxt_mx, H_val)
+                mx.eval(nxt_mx, H_val) if compute_entropy else mx.eval(nxt_mx)
                 nxt = int(nxt_mx.item())
             else:
                 scaled = lg_f32 / temperature
                 p_samp = mx.softmax(scaled)
-                mx.eval(p_samp, H_val)
+                mx.eval(p_samp, H_val) if compute_entropy else mx.eval(p_samp)
                 p_np = np.array(p_samp, dtype=np.float64)
                 p_np = np.maximum(p_np, 0.0)
                 if top_p < 1.0:
@@ -1132,7 +1188,7 @@ class ForkMindEngine:
                     p_np /= p_np.sum()
                     nxt = int(rng.choice(len(p_np), p=p_np) if rng is not None else np.random.choice(len(p_np), p=p_np))
 
-            h_float = max(0.0, float(H_val.item()))
+            h_float = max(0.0, float(H_val.item())) if compute_entropy else 0.0
             if nxt in self.eos_ids:
                 break
             gen_ids.append(nxt)

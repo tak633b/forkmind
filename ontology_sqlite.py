@@ -25,6 +25,8 @@ from typing import Any, Optional
 
 import numpy as np
 
+from memory_safety import TRUTH_RANK, normalize_truth_state, scrub_secrets
+
 # 17-class ontology hierarchy rooted at Entity
 DEFAULT_CLASSES: list[tuple[str, Optional[str], str]] = [
     ("Entity", None, "Root class for all ontology entities."),
@@ -192,7 +194,8 @@ class OntologySQLiteStore:
                     recorded_at TEXT NOT NULL,
                     source TEXT NOT NULL DEFAULT 'user',
                     trust INTEGER NOT NULL DEFAULT 3,
-                    confidence REAL NOT NULL DEFAULT 1.0
+                    confidence REAL NOT NULL DEFAULT 1.0,
+                    truth_state TEXT DEFAULT 'observed'
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_facts_subj_rel_open
@@ -205,6 +208,14 @@ class OntologySQLiteStore:
                     ON entities (class_name);
                 """
             )
+            # Safe migration for existing databases created prior to truth_state column
+            fact_cols = {
+                str(r["name"])
+                for r in cur.execute("PRAGMA table_info(facts)").fetchall()
+            }
+            if "truth_state" not in fact_cols:
+                cur.execute("ALTER TABLE facts ADD COLUMN truth_state TEXT DEFAULT 'observed'")
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_facts_truth_state ON facts (truth_state)")
             cur.executemany(
                 "INSERT OR IGNORE INTO classes (name, parent, description) VALUES (?, ?, ?)",
                 DEFAULT_CLASSES,
@@ -234,13 +245,13 @@ class OntologySQLiteStore:
         eid = str(entity_id).strip()
         if not eid:
             raise ValueError("entity_id must be non-empty")
-        ename = str(name or eid).strip()
+        ename, _ = scrub_secrets(str(name or eid).strip())
         eclass = str(class_name or "Entity").strip()
-        esum = str(summary or "").strip()
+        esum, _ = scrub_secrets(str(summary or "").strip())
         alias_list: list[str] = []
         seen: set[str] = set()
         for a in (aliases or []):
-            s = str(a).strip()
+            s, _ = scrub_secrets(str(a).strip())
             if s and s not in seen:
                 seen.add(s)
                 alias_list.append(s)
@@ -296,11 +307,14 @@ class OntologySQLiteStore:
         trust: int = 3,
         confidence: float = 1.0,
         supersede: Optional[bool] = None,
+        truth_state: str = "observed",
     ) -> dict[str, Any]:
         subj = str(subject_id).strip()
         rel = str(relation).strip()
         obj_id = str(object_id).strip() if object_id is not None else None
         obj_lit = str(object_literal) if object_literal is not None else None
+        if obj_lit is not None:
+            obj_lit, _ = scrub_secrets(obj_lit)
         if not subj or not rel:
             raise ValueError("subject_id and relation must be non-empty")
         if obj_id is None and obj_lit is None:
@@ -311,6 +325,7 @@ class OntologySQLiteStore:
         src = str(source or "user")
         tr = int(trust)
         conf = max(0.0, min(1.0, float(confidence)))
+        t_state = normalize_truth_state(truth_state)
 
         with self._lock:
             rel_row = self._conn.execute(
@@ -322,7 +337,8 @@ class OntologySQLiteStore:
 
             open_rows = self._conn.execute(
                 """
-                SELECT id, object_id, object_literal, trust, valid_from
+                SELECT id, object_id, object_literal, trust, valid_from,
+                       COALESCE(truth_state, 'observed') AS truth_state
                 FROM facts
                 WHERE subject_id = ? AND relation = ? AND valid_to IS NULL
                 """,
@@ -346,13 +362,22 @@ class OntologySQLiteStore:
                         "existing_trust": int(existing["trust"]),
                         "attempted_trust": tr,
                     }
+                existing_ts = normalize_truth_state(existing["truth_state"])
+                if existing_ts == "verified" and t_state == "hypothesis":
+                    return {
+                        "status": "blocked_by_truth_state",
+                        "subject_id": subj,
+                        "relation": rel,
+                        "existing_truth_state": existing_ts,
+                        "attempted_truth_state": t_state,
+                    }
                 self._conn.execute(
                     """
                     UPDATE facts
-                    SET recorded_at = ?, source = ?, trust = ?, confidence = ?
+                    SET recorded_at = ?, source = ?, trust = ?, confidence = ?, truth_state = ?
                     WHERE id = ?
                     """,
-                    (rec, src, tr, conf, existing["id"]),
+                    (rec, src, tr, conf, t_state, existing["id"]),
                 )
                 self._conn.commit()
                 self._svd_dirty = True
@@ -360,6 +385,7 @@ class OntologySQLiteStore:
                     "status": "unchanged",
                     "fact_id": int(existing["id"]),
                     "superseded": 0,
+                    "truth_state": t_state,
                 }
 
             closed_ids: list[int] = []
@@ -373,9 +399,19 @@ class OntologySQLiteStore:
                         "existing_trust": max_existing_trust,
                         "attempted_trust": tr,
                     }
+                if t_state == "hypothesis" and any(
+                    normalize_truth_state(r["truth_state"]) == "verified" for r in different_open
+                ):
+                    return {
+                        "status": "blocked_by_truth_state",
+                        "subject_id": subj,
+                        "relation": rel,
+                        "existing_truth_state": "verified",
+                        "attempted_truth_state": t_state,
+                    }
                 for r in different_open:
                     self._conn.execute(
-                        "UPDATE facts SET valid_to = ? WHERE id = ?",
+                        "UPDATE facts SET valid_to = ?, truth_state = 'obsolete' WHERE id = ?",
                         (vf, r["id"]),
                     )
                     closed_ids.append(int(r["id"]))
@@ -383,10 +419,10 @@ class OntologySQLiteStore:
             cur = self._conn.execute(
                 """
                 INSERT INTO facts
-                    (subject_id, relation, object_id, object_literal, valid_from, valid_to, recorded_at, source, trust, confidence)
-                VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)
+                    (subject_id, relation, object_id, object_literal, valid_from, valid_to, recorded_at, source, trust, confidence, truth_state)
+                VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?)
                 """,
-                (subj, rel, obj_id, obj_lit, vf, rec, src, tr, conf),
+                (subj, rel, obj_id, obj_lit, vf, rec, src, tr, conf, t_state),
             )
             self._conn.commit()
             self._svd_dirty = True
@@ -395,6 +431,7 @@ class OntologySQLiteStore:
                 "fact_id": int(cur.lastrowid),
                 "superseded": len(closed_ids),
                 "closed_fact_ids": closed_ids,
+                "truth_state": t_state,
             }
 
     def query_facts(
@@ -431,6 +468,7 @@ class OntologySQLiteStore:
             sql = f"""
             SELECT id AS fact_id, subject_id, relation, object_id, object_literal,
                    valid_from, valid_to, recorded_at, source, trust, confidence,
+                   COALESCE(truth_state, 'observed') AS truth_state,
                    1 AS hop, 0 AS inferred, 'direct' AS derivation
             FROM facts f
             WHERE {temporal_cond}
@@ -446,13 +484,15 @@ class OntologySQLiteStore:
         WITH RECURSIVE
         active_facts AS (
             SELECT f.id, f.subject_id, f.relation, f.object_id, f.object_literal,
-                   f.valid_from, f.valid_to, f.recorded_at, f.source, f.trust, f.confidence
+                   f.valid_from, f.valid_to, f.recorded_at, f.source, f.trust, f.confidence,
+                   COALESCE(f.truth_state, 'observed') AS truth_state
             FROM facts f
             WHERE {temporal_cond}
         ),
         base_edges AS (
             SELECT af.id AS fact_id, af.subject_id, af.relation, af.object_id, af.object_literal,
                    af.valid_from, af.valid_to, af.recorded_at, af.source, af.trust, af.confidence,
+                   af.truth_state,
                    1 AS hop, 0 AS inferred, 'direct' AS derivation,
                    '|' || af.subject_id || '|' || COALESCE(af.object_id, '') || '|' AS path
             FROM active_facts af
@@ -460,7 +500,7 @@ class OntologySQLiteStore:
             SELECT af.id AS fact_id, af.object_id AS subject_id, r.inverse_of AS relation,
                    af.subject_id AS object_id, NULL AS object_literal,
                    af.valid_from, af.valid_to, af.recorded_at, af.source, af.trust,
-                   af.confidence,
+                   af.confidence, af.truth_state,
                    1 AS hop, 1 AS inferred, 'inverse' AS derivation,
                    '|' || af.object_id || '|' || af.subject_id || '|' AS path
             FROM active_facts af
@@ -470,7 +510,7 @@ class OntologySQLiteStore:
             SELECT af.id AS fact_id, af.object_id AS subject_id, af.relation AS relation,
                    af.subject_id AS object_id, NULL AS object_literal,
                    af.valid_from, af.valid_to, af.recorded_at, af.source, af.trust,
-                   af.confidence,
+                   af.confidence, af.truth_state,
                    1 AS hop, 1 AS inferred, 'symmetric' AS derivation,
                    '|' || af.object_id || '|' || af.subject_id || '|' AS path
             FROM active_facts af
@@ -479,16 +519,22 @@ class OntologySQLiteStore:
         ),
         reach(fact_id, subject_id, relation, object_id, object_literal,
               valid_from, valid_to, recorded_at, source, trust,
-              confidence, hop, inferred, derivation, path) AS (
+              confidence, truth_state, hop, inferred, derivation, path) AS (
             SELECT fact_id, subject_id, relation, object_id, object_literal,
                    valid_from, valid_to, recorded_at, source, trust,
-                   confidence, hop, inferred, derivation, path
+                   confidence, truth_state, hop, inferred, derivation, path
             FROM base_edges
             UNION ALL
             SELECT rc.fact_id, rc.subject_id, rc.relation, be.object_id, NULL AS object_literal,
                    rc.valid_from, rc.valid_to, rc.recorded_at, rc.source,
                    MIN(rc.trust, be.trust) AS trust,
                    MIN(rc.confidence, be.confidence) * 0.85 AS confidence,
+                   CASE
+                       WHEN (CASE rc.truth_state WHEN 'verified' THEN 5 WHEN 'observed' THEN 4 WHEN 'hypothesis' THEN 3 WHEN 'disputed' THEN 2 WHEN 'obsolete' THEN 1 ELSE 0 END)
+                         <= (CASE be.truth_state WHEN 'verified' THEN 5 WHEN 'observed' THEN 4 WHEN 'hypothesis' THEN 3 WHEN 'disputed' THEN 2 WHEN 'obsolete' THEN 1 ELSE 0 END)
+                       THEN rc.truth_state
+                       ELSE be.truth_state
+                   END AS truth_state,
                    rc.hop + 1 AS hop,
                    1 AS inferred,
                    'transitive' AS derivation,
@@ -506,7 +552,7 @@ class OntologySQLiteStore:
         dedup AS (
             SELECT fact_id, subject_id, relation, object_id, object_literal,
                    valid_from, valid_to, recorded_at, source, trust,
-                   confidence, hop, inferred, derivation,
+                   confidence, truth_state, hop, inferred, derivation,
                    ROW_NUMBER() OVER (
                        PARTITION BY subject_id, relation, COALESCE(object_id, ''), COALESCE(object_literal, '')
                        ORDER BY inferred ASC, hop ASC, confidence DESC, fact_id ASC
@@ -516,7 +562,7 @@ class OntologySQLiteStore:
         )
         SELECT fact_id, subject_id, relation, object_id, object_literal,
                valid_from, valid_to, recorded_at, source, trust,
-               confidence, hop, inferred, derivation
+               confidence, truth_state, hop, inferred, derivation
         FROM dedup
         WHERE rn = 1
         ORDER BY inferred ASC, hop ASC, subject_id ASC, relation ASC, fact_id ASC
@@ -540,6 +586,7 @@ class OntologySQLiteStore:
             "source": r["source"],
             "trust": int(r["trust"]),
             "confidence": round(float(r["confidence"]), 6),
+            "truth_state": normalize_truth_state(r["truth_state"]),
             "hop": int(r["hop"]),
             "inferred": bool(r["inferred"]),
             "derivation": r["derivation"],
@@ -801,6 +848,138 @@ class OntologySQLiteStore:
             suffix = f": {summary_1line}" if summary_1line else ""
             lines.append(f"- [{r['class_name']}] {r['name']} ({r['id']}){suffix}")
         return "\n".join(lines)
+
+    def render_stable_prefix(self, max_lines: int = 40) -> str:
+        """Render ONLY verified (or pinned) Rule and Preference facts/entities sorted by ID.
+
+        Designed for KV-cache prefix stability (HOUSHO pattern): dynamic writes to
+        Project, Task, Failure, or hypothesis facts change 0 bytes of this output.
+        """
+        limit = max(1, int(max_lines))
+        with self._lock:
+            ent_rows = self._conn.execute(
+                """
+                WITH RECURSIVE stable_classes(name) AS (
+                    SELECT 'Rule'
+                    UNION ALL
+                    SELECT 'Preference'
+                    UNION ALL
+                    SELECT c.name FROM classes c JOIN stable_classes sc ON c.parent = sc.name
+                )
+                SELECT id, name, class_name, summary, aliases_json
+                FROM entities
+                WHERE class_name IN (SELECT name FROM stable_classes)
+                ORDER BY id ASC
+                """
+            ).fetchall()
+
+            fact_rows = self._conn.execute(
+                """
+                SELECT id, subject_id, relation, object_id, object_literal
+                FROM facts
+                WHERE valid_to IS NULL AND COALESCE(truth_state, 'observed') = 'verified'
+                ORDER BY subject_id ASC, id ASC
+                """
+            ).fetchall()
+
+        verified_by_subj: dict[str, list[sqlite3.Row]] = {}
+        for fr in fact_rows:
+            verified_by_subj.setdefault(str(fr["subject_id"]), []).append(fr)
+
+        lines: list[str] = []
+        for er in ent_rows:
+            if len(lines) >= limit:
+                break
+            eid = str(er["id"])
+            ename = re.sub(r"\s+", " ", str(er["name"] or eid)).strip()
+            eclass = str(er["class_name"])
+            try:
+                aliases = json.loads(er["aliases_json"] or "[]")
+            except Exception:
+                aliases = []
+            is_pinned = any(str(a).strip().lower() == "pinned" for a in aliases)
+            v_facts = verified_by_subj.get(eid, [])
+            if v_facts:
+                for fr in v_facts:
+                    if len(lines) >= limit:
+                        break
+                    val = fr["object_literal"] if fr["object_literal"] is not None else (
+                        f"[[{fr['object_id']}]]" if fr["object_id"] else ""
+                    )
+                    val_clean = re.sub(r"\s+", " ", str(val or "")).strip()
+                    lines.append(f"- [{eclass}] [[{eid}]] {ename} ({fr['relation']}): {val_clean}")
+            elif is_pinned:
+                summary_1line = re.sub(r"\s+", " ", str(er["summary"] or "")).strip()
+                suffix = f": {summary_1line}" if summary_1line else ""
+                lines.append(f"- [{eclass}] [[{eid}]] {ename}{suffix}")
+
+        return "\n".join(lines)
+
+    def render_dynamic_delta(self, max_bytes: int = 2048) -> str:
+        """Render compact category counts + active Project/Task/Failure/hypothesis wikilinks capped under max_bytes."""
+        budget = int(max_bytes)
+        if budget <= 0:
+            return ""
+
+        with self._lock:
+            class_counts = self._conn.execute(
+                "SELECT class_name, COUNT(*) AS cnt FROM entities GROUP BY class_name ORDER BY class_name ASC"
+            ).fetchall()
+            hyp_count = int(
+                self._conn.execute(
+                    "SELECT COUNT(*) FROM facts WHERE valid_to IS NULL AND truth_state = 'hypothesis'"
+                ).fetchone()[0]
+            )
+            active_entities = self._conn.execute(
+                """
+                SELECT id, name, class_name, summary
+                FROM entities
+                WHERE class_name IN ('Project', 'Task', 'Failure')
+                ORDER BY updated_at DESC, id ASC
+                """
+            ).fetchall()
+            hyp_facts = self._conn.execute(
+                """
+                SELECT f.id, f.subject_id, f.relation, f.object_id, f.object_literal
+                FROM facts f
+                WHERE f.valid_to IS NULL AND f.truth_state = 'hypothesis'
+                ORDER BY f.id DESC
+                """
+            ).fetchall()
+
+        count_parts = [f"{r['class_name']}={int(r['cnt'])}" for r in class_counts]
+        count_parts.append(f"hypotheses={hyp_count}")
+        header = f"Counts: {', '.join(count_parts)}"
+
+        candidates: list[str] = [header]
+        for er in active_entities:
+            summary_1line = re.sub(r"\s+", " ", str(er["summary"] or "")).strip()
+            if len(summary_1line) > 80:
+                summary_1line = summary_1line[:77] + "..."
+            suffix = f": {summary_1line}" if summary_1line else ""
+            candidates.append(f"- [{er['class_name']}] [[{er['id']}]] {er['name']}{suffix}")
+
+        for hf in hyp_facts:
+            target = (
+                re.sub(r"\s+", " ", str(hf["object_literal"])).strip()
+                if hf["object_literal"] is not None
+                else f"[[{hf['object_id']}]]"
+            )
+            if len(target) > 80:
+                target = target[:77] + "..."
+            candidates.append(f"- [hypothesis] [[{hf['subject_id']}]] {hf['relation']} {target}")
+
+        selected: list[str] = []
+        for line in candidates:
+            trial = "\n".join(selected + [line])
+            if len(trial.encode("utf-8")) <= budget:
+                selected.append(line)
+            else:
+                if not selected:
+                    raw = line.encode("utf-8")[:budget]
+                    return raw.decode("utf-8", errors="ignore")
+                break
+        return "\n".join(selected)
 
     def rule_failure_stats(self) -> dict[str, int]:
         sql = """

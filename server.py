@@ -25,6 +25,7 @@ from typing import Optional
 from urllib.parse import parse_qs, urlparse
 
 from batcher import ContinuousBatchScheduler
+from brain_vault import BrainVault
 from compat_api import (
     anthropic_to_openai_request,
     openai_to_anthropic_response,
@@ -40,6 +41,8 @@ from memory_sleep import MemTSleepManager
 from ontology_sqlite import OntologySQLiteStore
 from profiles import clean_model_output, format_chat_with_boundary
 from rescue import KnowledgeRescue, PeerOracleClient, SearXNGClient
+from skill_store import SkillStore
+from sleep_controller import SleepController
 from structured import extract_and_validate_json, parse_tool_calls, prepare_messages_for_tools_and_schema
 from udr import ForkMindUDR, HybridKnowledgeIndex
 from vision import ForkMindVision, message_has_images
@@ -161,11 +164,17 @@ class ForkMindState:
         self.engine.init_gradient_memory(mem_path)
         self._last_gm_sleep: Optional[dict] = None
         self.ontology = OntologySQLiteStore(Path(mem_path) / "ontology.sqlite3")
+        self.vault = BrainVault(Path(mem_path) / "brain")
+        self.skills = SkillStore(Path(mem_path) / "skills")
 
         def _on_sleep_consolidate(cards: list[dict]) -> None:
             self.add_knowledge_dir(str(Path(mem_path) / "udr_cards"))
             try:
                 self.ontology.ingest_memt_cards(cards)
+            except Exception:
+                pass
+            try:
+                self.vault.sync_from_ontology(self.ontology)
             except Exception:
                 pass
             try:
@@ -183,6 +192,13 @@ class ForkMindState:
             mem_path,
             sleep_peer=self.peer or self.council_judge,
             on_consolidate=_on_sleep_consolidate,
+        )
+        self.sleep_ctrl = SleepController(
+            self.memory,
+            self.ontology,
+            self.vault,
+            self.skills,
+            state_path=Path(mem_path) / "sleep_state.json",
         )
         if (Path(mem_path) / "udr_cards").is_dir():
             self.add_knowledge_dir(str(Path(mem_path) / "udr_cards"))
@@ -333,6 +349,26 @@ def make_handler(state: ForkMindState):
                 self._send_json(200, {"hits": hits, "count": len(hits)})
             elif path == "/v1/memory/ontology/stats":
                 self._send_json(200, state.ontology.stats())
+            elif path == "/v1/memory/prefix":
+                self._send_json(200, {
+                    "stable_prefix": state.ontology.render_stable_prefix(),
+                    "dynamic_delta": state.ontology.render_dynamic_delta(),
+                    "vault_stable_prefix": state.vault.read_stable_prefix(),
+                    "vault_dynamic_index": state.vault.read_dynamic_index(),
+                    "active_skills_index": state.skills.render_active_index(),
+                })
+            elif path == "/v1/memory/vault/search":
+                q = qs.get("q", [""])[0]
+                top_k = int(qs.get("top_k", ["5"])[0])
+                hits = state.vault.search_notes(q, top_k=top_k)
+                self._send_json(200, {"hits": hits, "count": len(hits)})
+            elif path == "/v1/memory/sleep/status":
+                self._send_json(200, state.sleep_ctrl.status())
+            elif path == "/v1/memory/skills":
+                self._send_json(200, {
+                    "skills": state.skills.list_skills(),
+                    "active_index": state.skills.render_active_index(),
+                })
             elif path == "/v1/models":
                 self._send_json(200, {"object": "list", "data": MODELS})
             elif path == "/v1/stats":
@@ -396,6 +432,68 @@ def make_handler(state: ForkMindState):
                 res = state.memory.run_sleep(force=bool(body.get("force", False)))
                 res["gradient_memory"] = state.gradient_memory_stats()
                 self._send_json(200, res)
+                return
+
+            if self.path == "/v1/memory/vault/sync":
+                self._send_json(200, state.vault.sync_from_ontology(state.ontology))
+                return
+
+            if self.path == "/v1/memory/reflect":
+                self._send_json(200, state.sleep_ctrl.reflect(force=bool(body.get("force", False))))
+                return
+
+            if self.path == "/v1/memory/ruminate":
+                self._send_json(200, state.sleep_ctrl.ruminate())
+                return
+
+            if self.path == "/v1/memory/meditate":
+                self._send_json(200, state.sleep_ctrl.meditate())
+                return
+
+            if self.path == "/v1/memory/dream":
+                self._send_json(200, state.sleep_ctrl.dream(max_hypotheses=int(body.get("max_hypotheses", 5))))
+                return
+
+            if self.path == "/v1/memory/sleep/start":
+                self._send_json(200, state.sleep_ctrl.start_background(poll_interval=float(body.get("poll_interval", 1.0))))
+                return
+
+            if self.path == "/v1/memory/sleep/wake":
+                self._send_json(200, state.sleep_ctrl.wake())
+                return
+
+            if self.path == "/v1/memory/skills/propose":
+                try:
+                    res = state.skills.propose(
+                        name=str(body.get("name", "")),
+                        title=str(body.get("title") or body.get("name") or ""),
+                        body=str(body.get("body", "")),
+                        trigger=str(body.get("trigger", "")),
+                        origin=str(body.get("origin", "user")),
+                        source_failures=body.get("source_failures"),
+                    )
+                    self._send_json(200, res)
+                except ValueError as e:
+                    self._send_json(400, {"error": str(e)})
+                return
+
+            if self.path == "/v1/memory/skills/promote":
+                try:
+                    res = state.skills.promote(
+                        name=str(body.get("name", "")),
+                        verified_by=str(body.get("verified_by", "regression")),
+                    )
+                    self._send_json(200, res)
+                except ValueError as e:
+                    self._send_json(400, {"error": str(e)})
+                return
+
+            if self.path == "/v1/memory/skills/rollback":
+                try:
+                    res = state.skills.rollback(name=str(body.get("name", "")))
+                    self._send_json(200, res)
+                except ValueError as e:
+                    self._send_json(400, {"error": str(e)})
                 return
 
             if self.path == "/v1/memory/ontology/assert":
@@ -542,6 +640,11 @@ def make_handler(state: ForkMindState):
                 self._send_json(404, {"error": "not found"})
                 return
 
+            with state.sleep_ctrl.user_request_guard():
+                self._handle_chat_completions(body)
+            return
+
+        def _handle_chat_completions(self, body: dict):
             model_id = body.get("model", primary_id)
             raw_messages = body.get("messages", [])
             tools = body.get("tools")

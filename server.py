@@ -23,6 +23,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Optional
 
+import mlx.core as mx
+
 from batcher import ContinuousBatchScheduler
 from compat_api import (
     anthropic_to_openai_request,
@@ -903,6 +905,18 @@ def check_council_extra_bodies(body: dict) -> None:
         validate_extra_body(spec.get("extra_body"))
 
 
+def apply_mlx_memory_limit(limit_gb: Optional[float]) -> Optional[int]:
+    """Cap MLX memory for this process. Returns the buffer-cache cap in bytes, or None when no limit is asked for."""
+    if limit_gb is None:
+        return None
+    if not limit_gb >= 1.0:
+        raise SystemExit(f"--mlx-memory-limit-gb must be at least 1, got {limit_gb}")
+    gib = 1024**3
+    mx.set_memory_limit(int(limit_gb * gib))
+    mx.set_wired_limit(int((limit_gb - 0.5) * gib))
+    return gib // 4
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="ForkMind v1.0 OpenAI-Compatible Monolithic MLX Inference Server")
     ap.add_argument("--host", default="127.0.0.1")
@@ -933,7 +947,9 @@ def main() -> None:
     ap.add_argument("--embed-model", default=None, help="Optional local embedding model path for /v1/embeddings")
     ap.add_argument("--max-batch-size", type=int, default=12, help="Max concurrent GPU batch size (Continuous Batching)")
     ap.add_argument("--knowledge-dir", default=None)
+    ap.add_argument("--mlx-memory-limit-gb", type=float, default=None, help="Optional cap on MLX memory for this process (for 16 GB Macs)")
     args = ap.parse_args()
+    mlx_cache_cap = apply_mlx_memory_limit(args.mlx_memory_limit_gb)
 
     # Smart defaults when running the bundled Glimmer 1.5 path without overriding flags
     adapter = args.adapter_path
@@ -971,6 +987,8 @@ def main() -> None:
         peer_extra_body=args.peer_extra_body, council_judge_extra_body=args.council_judge_extra_body,
         swarm_extra_body=args.swarm_extra_body,
     )
+    if mlx_cache_cap is not None:  # the engine sets its own, larger cache limit while loading
+        mx.set_cache_limit(mlx_cache_cap)
     print(
         f"[ForkMind v1.0] Ready in {state.engine.load_sec:.2f}s | Model={state.served_model_name} "
         f"(family={state.profile.family}, H={state.profile.hidden_size}) "

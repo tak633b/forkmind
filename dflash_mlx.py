@@ -221,20 +221,32 @@ class DFlashDecoderLayer(nn.Module):
         return h + self.mlp(self.post_attention_layernorm(h))
 
 
+_CONV_COMPILED: dict[int, Any] = {}
+
+
 def _grouped_dynamic_convolve(hidden, dynamic, base, group_size):
-    batch, length, hidden_size = hidden.shape
-    groups = hidden_size // group_size
-    blocks = hidden.reshape(batch, length, groups, group_size)
-    dynamic = dynamic.reshape(batch, length, base.shape[0], groups, 1)
-    output = mx.zeros_like(blocks)
-    for offset in range(base.shape[0]):
-        values = blocks if offset == 0 else mx.concatenate(
-            (mx.zeros_like(blocks[:, :offset]), blocks[:, :-offset]), axis=1
-        )
-        kernel = base[offset].reshape(1, 1, groups, group_size).astype(hidden.dtype)
-        output = output + kernel * values
-        output = output + dynamic[:, :, offset] * values
-    return output.reshape(hidden.shape)
+    gs = int(group_size)
+    fn = _CONV_COMPILED.get(gs)
+    if fn is None:
+        @mx.compile
+        def _convolve(hidden, dynamic, base):
+            batch, length, hidden_size = hidden.shape
+            groups = hidden_size // gs
+            blocks = hidden.reshape(batch, length, groups, gs)
+            dynamic = dynamic.reshape(batch, length, base.shape[0], groups, 1)
+            output = mx.zeros_like(blocks)
+            for offset in range(base.shape[0]):
+                values = blocks if offset == 0 else mx.concatenate(
+                    (mx.zeros_like(blocks[:, :offset]), blocks[:, :-offset]), axis=1
+                )
+                kernel = base[offset].reshape(1, 1, groups, gs).astype(hidden.dtype)
+                output = output + kernel * values
+                output = output + dynamic[:, :, offset] * values
+            return output.reshape(hidden.shape)
+
+        fn = _convolve
+        _CONV_COMPILED[gs] = fn
+    return fn(hidden, dynamic, base)
 
 
 class GroupedDynamicCausalConv(nn.Module):
@@ -295,9 +307,10 @@ class CandidateSelector(nn.Module):
         self.successor_codebook = nn.Embedding(config.vocab_size, config.selector_rank)
         self.hidden_projection = nn.Linear(config.hidden_size, config.selector_rank, bias=False)
 
-    def select(self, hidden, logits, anchor_ids, temperature):
-        candidates = mx.argpartition(logits, -self.top_k, axis=-1)[..., -self.top_k:]
-        unary = mx.take_along_axis(logits, candidates, axis=-1)
+    def select(self, hidden, logits, anchor_ids, temperature, token_ids=None):
+        local_cands = mx.argpartition(logits, -self.top_k, axis=-1)[..., -self.top_k:]
+        unary = mx.take_along_axis(logits, local_cands, axis=-1)
+        candidates = token_ids[local_cands] if token_ids is not None else local_cands
         hidden = self.hidden_projection(hidden)
         predecessor = anchor_ids
         path, q_rows = [], []
@@ -416,10 +429,21 @@ class DFlash2DraftModel(DFlashDraftModel):
         super().__init__(config)
         self.candidate_selector = CandidateSelector(config)
 
-    def propose(self, inputs, target_hidden, cache, temperature, logits_start: int = 0):
+    def propose(self, inputs, target_hidden, cache, temperature, logits_start: int = 0, vocab_selection=None):
         hidden = self.hidden_states(inputs, target_hidden, cache, logits_start)
+        if vocab_selection is not None and getattr(self, "draft_vocab", None) is not None:
+            logits = self.draft_vocab.logits(
+                hidden,
+                vocab_selection,
+                multiplier=self.config.output_multiplier,
+                softcap=self.config.final_logit_softcapping,
+            )
+            token_ids = vocab_selection.ids
+        else:
+            logits = self.compute_logits(hidden)
+            token_ids = None
         return self.candidate_selector.select(
-            hidden, self.compute_logits(hidden), inputs[:, 0], temperature
+            hidden, logits, inputs[:, 0], temperature, token_ids=token_ids
         )
 
 

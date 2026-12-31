@@ -62,6 +62,12 @@ except Exception:
     verify_qmm_armed = None
 
 try:
+    from omlx_kernels.vocabulary import DraftVocabulary, RECENT_TOKENS as _VOCAB_RECENT_TOKENS
+except Exception:
+    DraftVocabulary = None
+    _VOCAB_RECENT_TOKENS = 64
+
+try:
     from pend_verifier import PENDConfig, extract_pend_stats_mlx, pend_verify_from_stats
 except Exception:
     PENDConfig = None
@@ -171,6 +177,7 @@ class ForkMindEngine:
 
         # Optional DFlash-2 Speculative Draft Model (auto-skipped if hidden_size mismatches target model)
         self.draft = None
+        self.draft_vocab = None
         self.draft_hidden_tail = 128
         self.dflash_adaptive = bool(dflash_adaptive)
         self.dflash_verify_mode = str(dflash_verify_mode or "strict").strip().lower()
@@ -185,6 +192,14 @@ class ForkMindEngine:
                     self.draft = draft_cand
                     if apply_verify_kernels is not None:
                         self.verify_kernels_active = bool(apply_verify_kernels(self.model, self.draft))
+                    if DraftVocabulary is not None:
+                        try:
+                            dv = DraftVocabulary.build(self.draft.lm_head, self.tok)
+                            if dv is not None:
+                                self.draft.draft_vocab = dv
+                                self.draft_vocab = dv
+                        except Exception:
+                            self.draft_vocab = None
             except Exception as _df_err:
                 print(f"[ForkMindEngine] DFlash-2 load skipped: {_df_err}", file=sys.stderr)
                 self.draft = None
@@ -687,6 +702,7 @@ class ForkMindEngine:
         temperature: float = 0.0,
         top_p: float = 0.95,
         verify_mode: Optional[str] = None,
+        stream_text: bool = True,
     ) -> Iterator[tuple[int, str, float]]:
         """100% lossless (strict) or PEND concurrent (pend) DFlash-2 speculative streaming on Forkable KV."""
         draft = self.draft
@@ -698,6 +714,7 @@ class ForkMindEngine:
             and extract_pend_stats_mlx is not None
             and pend_verify_from_stats is not None
         )
+        engram_active = self.engram is not None and self.engram.mode != "off"
         cache, logits = snap.fork()
         self.stats["total_forks"] += 1
 
@@ -716,12 +733,16 @@ class ForkMindEngine:
         if tok0 in self.eos_ids:
             return
         gen_ids = [tok0]
-        prev_text = self.tok.decode(gen_ids, skip_special_tokens=True)
-        if prev_text.endswith("\ufffd"):
+        if stream_text:
+            prev_text = self.tok.decode(gen_ids, skip_special_tokens=True)
+            if prev_text.endswith("\ufffd"):
+                prev_text = ""
+                yield tok0, "", max(0.0, H_first)
+            else:
+                yield tok0, prev_text, max(0.0, H_first)
+        else:
             prev_text = ""
             yield tok0, "", max(0.0, H_first)
-        else:
-            yield tok0, prev_text, max(0.0, H_first)
 
         # Fresh draft cache starts cleanly at offset=0 (RoPE is translation-invariant;
         # draft.propose only appends x_ctx = accepted hidden states, so no draft_cache trim needed!)
@@ -729,167 +750,181 @@ class ForkMindEngine:
         hidden = snap.tail_hidden  # [1, L_tail, 5*H]
 
         # MoE-aware Adaptive Block Size + Adaptive Auto-Bypass:
-        # start at min(8, block_size); if rolling tok/cycle < 2.4 (e.g. open-ended Japanese prose),
-        # temporarily bypass to Solo 1-token decode for 20 tokens, then probe DFlash-2 again!
         cur_bs = min(8, block_size)
         last_H = max(0.0, H_first)
         recent_emits: list[int] = []
         solo_cooldown = 0
         n = 1
-        while n < max_tokens:
-            if solo_cooldown > 0:
-                # Zero-overhead Solo 1-token decode burst (keeps target hidden states synced!)
-                step_in = mx.array([[gen_ids[-1]]], dtype=mx.int32)
-                if self.engram is not None and self.engram.mode != "off":
-                    alpha_d = self.engram.alpha_for_entropy(last_H)
-                    if alpha_d > 0.0:
-                        self.engram.set_context(list(snap.tail_token_ids) + gen_ids[-8:], alpha=alpha_d, is_decode=True)
-                try:
-                    s_logits = self.model(step_in, cache=cache)[0, -1, :]
-                finally:
-                    if self.engram is not None:
-                        self.engram.clear_context()
-                s_hidden = mx.concatenate(self.model._hidden_states, axis=-1).astype(mx.bfloat16)
-                lg_s = s_logits.astype(mx.float32)
-                lse_s = mx.logsumexp(lg_s)
-                h_s_arr = mx.maximum(lse_s - mx.sum(mx.exp(lg_s - lse_s) * lg_s), 0.0)
-                if temperature <= 1e-5:
-                    nxt_arr = mx.argmax(lg_s)
-                    mx.eval(nxt_arr, h_s_arr, s_hidden)
-                    nxt = int(nxt_arr.item())
-                else:
-                    ps = mx.softmax(lg_s / temperature)
-                    mx.eval(ps, h_s_arr, s_hidden)
-                    p_np = np.maximum(np.array(ps, dtype=np.float64), 0.0)
-                    nxt = int(np.random.choice(len(p_np), p=p_np / p_np.sum()))
-                last_H = float(h_s_arr.item())
-                hidden = s_hidden
-                solo_cooldown -= 1
-                self.stats["dflash_bypass_tokens"] += 1
-                if nxt in self.eos_ids:
+        with dflash_mlx.wired_limit(self.model, [dflash_mlx.generation_stream]):
+            while n < max_tokens:
+                if solo_cooldown > 0:
+                    # Zero-overhead Solo 1-token decode burst (keeps target hidden states synced!)
+                    step_in = mx.array([[gen_ids[-1]]], dtype=mx.int32)
+                    if engram_active:
+                        alpha_d = self.engram.alpha_for_entropy(last_H)
+                        if alpha_d > 0.0:
+                            self.engram.set_context(list(snap.tail_token_ids) + gen_ids[-8:], alpha=alpha_d, is_decode=True)
+                    try:
+                        s_logits = self.model(step_in, cache=cache)[0, -1, :]
+                    finally:
+                        if engram_active:
+                            self.engram.clear_context()
+                    s_hidden = mx.concatenate(self.model._hidden_states, axis=-1).astype(mx.bfloat16)
+                    lg_s = s_logits.astype(mx.float32)
+                    lse_s = mx.logsumexp(lg_s)
+                    h_s_arr = mx.maximum(lse_s - mx.sum(mx.exp(lg_s - lse_s) * lg_s), 0.0)
+                    if temperature <= 1e-5:
+                        nxt_arr = mx.argmax(lg_s)
+                        mx.eval(nxt_arr, h_s_arr, s_hidden)
+                        nxt = int(nxt_arr.item())
+                    else:
+                        ps = mx.softmax(lg_s / temperature)
+                        mx.eval(ps, h_s_arr, s_hidden)
+                        p_np = np.maximum(np.array(ps, dtype=np.float64), 0.0)
+                        nxt = int(np.random.choice(len(p_np), p=p_np / p_np.sum()))
+                    last_H = float(h_s_arr.item())
+                    hidden = s_hidden
+                    solo_cooldown -= 1
+                    self.stats["dflash_bypass_tokens"] += 1
+                    if nxt in self.eos_ids:
+                        break
+                    gen_ids.append(nxt)
+                    n += 1
+                    if stream_text:
+                        cur_text = self.tok.decode(gen_ids, skip_special_tokens=True)
+                        if cur_text.endswith("\ufffd"):
+                            delta = ""
+                        else:
+                            delta = cur_text[len(prev_text) :]
+                            prev_text = cur_text
+                    else:
+                        delta = ""
+                    yield nxt, delta, last_H
+                    continue
+
+                bs = min(cur_bs, block_size, max_tokens - n + 1)
+                if bs <= 1:
                     break
-                gen_ids.append(nxt)
-                n += 1
-                cur_text = self.tok.decode(gen_ids, skip_special_tokens=True)
-                if cur_text.endswith("\ufffd"):
-                    delta = ""
-                else:
-                    delta = cur_text[len(prev_text) :]
-                    prev_text = cur_text
-                yield nxt, delta, last_H
-                continue
 
-            bs = min(cur_bs, block_size, max_tokens - n + 1)
-            if bs <= 1:
-                break
+                # Zero-Bubble GPU Pipelining (Splash/Sushi style):
+                # Chain draft.propose -> verify_input -> self.model(verify_input) -> PEND/argmax
+                # inside ONE continuous Metal command stream without intermediate CPU-GPU sync!
+                vocab_sel = None
+                if self.draft_vocab is not None:
+                    recent_ids = (list(snap.tail_token_ids) + gen_ids)[-_VOCAB_RECENT_TOKENS:]
+                    vocab_sel = self.draft_vocab.select([recent_ids])
+                with mx.stream(dflash_mlx.generation_stream):
+                    block = mx.array([[gen_ids[-1]] + [mask_id] * (bs - 1)], dtype=mx.int32)
+                    if verify_qmm_armed is not None and self.verify_kernels_active:
+                        with verify_qmm_armed(True):
+                            draft_tokens, draft_indices, draft_probs = draft.propose(
+                                block, hidden, draft_cache, temperature, logits_start=1, vocab_selection=vocab_sel
+                            )
+                    else:
+                        draft_tokens, draft_indices, draft_probs = draft.propose(
+                            block, hidden, draft_cache, temperature, logits_start=1, vocab_selection=vocab_sel
+                        )
 
-            block = mx.array([[gen_ids[-1]] + [mask_id] * (bs - 1)], dtype=mx.int32)
-            if verify_qmm_armed is not None and self.verify_kernels_active:
-                with verify_qmm_armed(True):
-                    draft_tokens, draft_indices, draft_probs = draft.propose(
-                        block, hidden, draft_cache, temperature, logits_start=1
-                    )
-            else:
-                draft_tokens, draft_indices, draft_probs = draft.propose(
-                    block, hidden, draft_cache, temperature, logits_start=1
-                )
-            mx.eval(draft_tokens)
+                    if engram_active:
+                        # Engram needs Python token IDs for n-gram lookup
+                        mx.eval(draft_tokens)
+                        alpha_d = self.engram.alpha_for_entropy(last_H)
+                        if alpha_d > 0.0:
+                            ctx_v = list(snap.tail_token_ids) + gen_ids[-8:] + draft_tokens[0].tolist()
+                            self.engram.set_context(ctx_v, alpha=alpha_d, is_decode=True)
 
-            verify_input = mx.concatenate([mx.array([[gen_ids[-1]]], dtype=mx.int32), draft_tokens], axis=1)
-            if self.engram is not None and self.engram.mode != "off":
-                alpha_d = self.engram.alpha_for_entropy(last_H)
-                if alpha_d > 0.0:
-                    ctx_v = list(snap.tail_token_ids) + gen_ids[-8:] + draft_tokens[0].tolist()
-                    self.engram.set_context(ctx_v, alpha=alpha_d, is_decode=True)
-            try:
-                if verify_qmm_armed is not None and self.verify_kernels_active:
-                    with verify_qmm_armed(True):
-                        v_logits = self.model(verify_input, cache=cache)
-                else:
-                    v_logits = self.model(verify_input, cache=cache)
-            finally:
-                if self.engram is not None:
-                    self.engram.clear_context()
-            v_hidden = mx.concatenate(self.model._hidden_states, axis=-1).astype(mx.bfloat16)
+                    verify_input = mx.concatenate([mx.array([[gen_ids[-1]]], dtype=mx.int32), draft_tokens], axis=1)
+                    try:
+                        if verify_qmm_armed is not None and self.verify_kernels_active:
+                            with verify_qmm_armed(True):
+                                v_logits = self.model(verify_input, cache=cache)
+                        else:
+                            v_logits = self.model(verify_input, cache=cache)
+                    finally:
+                        if engram_active:
+                            self.engram.clear_context()
+                    v_hidden = mx.concatenate(self.model._hidden_states, axis=-1).astype(mx.bfloat16)
 
-            if temperature > 1e-5:
-                target_probs = dflash_mlx._sampling_probs(v_logits, temperature, top_p, 0)
-                mx.eval(target_probs, v_hidden)
-                accepted, bonus = dflash_mlx._rejection_sample(draft_tokens, target_probs, draft_probs, draft_indices)
-            elif use_pend:
-                top1_ids, r_vals, c_vals = extract_pend_stats_mlx(v_logits, draft_tokens)
-                mx.eval(top1_ids, r_vals, c_vals, v_hidden)
-                d_list = draft_tokens[0].tolist()
-                t_list = top1_ids.tolist()
-                accepted, bonus, p_st = pend_verify_from_stats(
-                    d_list, t_list, r_vals.tolist(), c_vals.tolist(), self.pend_config
-                )
-                self.stats["pend_rescued_mismatches"] += p_st["pend_rescued_mismatches"]
-                self.stats["pend_concurrent_spans"] += p_st["pend_concurrent_spans"]
-            else:
-                target_tokens = mx.argmax(v_logits, axis=-1)
-                mx.eval(target_tokens, v_hidden)
-                d_list = draft_tokens[0].tolist()
-                t_list = target_tokens[0].tolist()
-                accepted = next((i for i in range(len(d_list)) if d_list[i] != t_list[i]), len(d_list))
-                bonus = t_list[accepted]
+                    v_f32 = v_logits[0].astype(mx.float32)
+                    v_lse = mx.logsumexp(v_f32, axis=-1, keepdims=True)
+                    all_H_arr = mx.maximum(v_lse[..., 0] - mx.sum(mx.exp(v_f32 - v_lse) * v_f32, axis=-1), 0.0)
 
-            # Vectorized GPU Shannon entropy H(p_t) across ONLY accepted positions (not rejected rows!)
-            acc_logits = v_logits[0, : accepted + 1, :].astype(mx.float32)
-            acc_lse = mx.logsumexp(acc_logits, axis=-1, keepdims=True)
-            acc_H_arr = mx.maximum(acc_lse[..., 0] - mx.sum(mx.exp(acc_logits - acc_lse) * acc_logits, axis=-1), 0.0)
-            mx.eval(acc_H_arr)
-            acc_H_list = acc_H_arr.tolist()
-            last_H = float(acc_H_list[-1]) if acc_H_list else 0.0
+                    if temperature > 1e-5:
+                        target_probs = dflash_mlx._sampling_probs(v_logits, temperature, top_p, 0)
+                        mx.eval(draft_tokens, target_probs, v_hidden, all_H_arr)
+                        accepted, bonus = dflash_mlx._rejection_sample(draft_tokens, target_probs, draft_probs, draft_indices)
+                    elif use_pend:
+                        top1_ids, r_vals, c_vals = extract_pend_stats_mlx(v_logits, draft_tokens)
+                        mx.eval(draft_tokens, top1_ids, r_vals, c_vals, v_hidden, all_H_arr)
+                        d_list = draft_tokens[0].tolist()
+                        t_list = top1_ids.tolist()
+                        accepted, bonus, p_st = pend_verify_from_stats(
+                            d_list, t_list, r_vals.tolist(), c_vals.tolist(), self.pend_config
+                        )
+                        self.stats["pend_rescued_mismatches"] += p_st["pend_rescued_mismatches"]
+                        self.stats["pend_concurrent_spans"] += p_st["pend_concurrent_spans"]
+                    else:
+                        target_tokens = mx.argmax(v_logits, axis=-1)
+                        mx.eval(draft_tokens, target_tokens, v_hidden, all_H_arr)
+                        d_list = draft_tokens[0].tolist()
+                        t_list = target_tokens[0].tolist()
+                        accepted = next((i for i in range(len(d_list)) if d_list[i] != t_list[i]), len(d_list))
+                        bonus = t_list[accepted]
 
-            d_list = draft_tokens[0].tolist()
-            new_tokens = (d_list[:accepted] + [bonus])[: max_tokens - n]
-            emitted = len(new_tokens)
-            self.stats["dflash_cycles"] += 1
-            self.stats["dflash_accepted_tokens"] += emitted
+                    acc_H_list = all_H_arr.tolist()[: accepted + 1]
+                    last_H = float(acc_H_list[-1]) if acc_H_list else 0.0
 
-            # Trim rejected tokens from target KV cache
-            trim_t = (bs - 1) - accepted
-            if trim_t > 0:
-                dflash_mlx._trim_recent_cache(cache, trim_t)
-            # Adapt block size & adaptive auto-bypass based on realized acceptance
-            if accepted >= bs - 2:
-                cur_bs = block_size
-            elif accepted >= 4:
-                cur_bs = min(block_size, max(cur_bs, 12))
-            elif accepted <= 1:
-                cur_bs = min(8, block_size)
+                    d_list = draft_tokens[0].tolist()
+                    new_tokens = (d_list[:accepted] + [bonus])[: max_tokens - n]
+                    emitted = len(new_tokens)
+                    self.stats["dflash_cycles"] += 1
+                    self.stats["dflash_accepted_tokens"] += emitted
 
-            if self.dflash_adaptive:
-                recent_emits.append(emitted)
-                if len(recent_emits) > 6:
-                    recent_emits.pop(0)
-                if len(recent_emits) == 6 and (sum(recent_emits) / 6.0) < 2.4:
-                    solo_cooldown = 20
-                    draft_cache = draft.make_cache()
-                    recent_emits.clear()
+                    # Trim rejected tokens from target KV cache
+                    trim_t = (bs - 1) - accepted
+                    if trim_t > 0:
+                        dflash_mlx._trim_recent_cache(cache, trim_t)
+                    # Adapt block size & adaptive auto-bypass based on realized acceptance
+                    if accepted >= bs - 2:
+                        cur_bs = block_size
+                    elif accepted >= 4:
+                        cur_bs = min(block_size, max(cur_bs, 12))
+                    elif accepted <= 1:
+                        cur_bs = min(8, block_size)
 
-            # Keep only accepted hidden states for next draft cycle
-            hidden = v_hidden[:, : accepted + 1, :]
+                    if self.dflash_adaptive:
+                        recent_emits.append(emitted)
+                        if len(recent_emits) > 6:
+                            recent_emits.pop(0)
+                        if len(recent_emits) == 6 and (sum(recent_emits) / 6.0) < 2.4:
+                            solo_cooldown = 20
+                            draft_cache = draft.make_cache()
+                            recent_emits.clear()
 
-            # Stream every accepted token live with exact per-token GPU entropy!
-            stop_hit = False
-            for idx_t, t in enumerate(new_tokens):
-                if t in self.eos_ids:
-                    stop_hit = True
+                    # Keep only accepted hidden states for next draft cycle
+                    hidden = v_hidden[:, : accepted + 1, :]
+
+                # Stream every accepted token live with exact per-token GPU entropy!
+                stop_hit = False
+                for idx_t, t in enumerate(new_tokens):
+                    if t in self.eos_ids:
+                        stop_hit = True
+                        break
+                    gen_ids.append(t)
+                    n += 1
+                    if stream_text:
+                        cur_text = self.tok.decode(gen_ids, skip_special_tokens=True)
+                        if cur_text.endswith("\ufffd"):
+                            delta = ""
+                        else:
+                            delta = cur_text[len(prev_text) :]
+                            prev_text = cur_text
+                    else:
+                        delta = ""
+                    h_t = float(acc_H_list[idx_t]) if idx_t < len(acc_H_list) else 0.0
+                    yield t, delta, h_t
+                if stop_hit:
                     break
-                gen_ids.append(t)
-                n += 1
-                cur_text = self.tok.decode(gen_ids, skip_special_tokens=True)
-                if cur_text.endswith("\ufffd"):
-                    delta = ""
-                else:
-                    delta = cur_text[len(prev_text) :]
-                    prev_text = cur_text
-                h_t = float(acc_H_list[idx_t]) if idx_t < len(acc_H_list) else 0.0
-                yield t, delta, h_t
-            if stop_hit:
-                break
 
     def snapshot_kv(
         self,
@@ -1031,7 +1066,7 @@ class ForkMindEngine:
             gen_ids = []
             entropies = []
             for tid, _, h_f in self._decode_stream_dflash2(
-                snap, max_tokens=max_tokens, temperature=temperature, top_p=top_p, verify_mode=verify_mode
+                snap, max_tokens=max_tokens, temperature=temperature, top_p=top_p, verify_mode=verify_mode, stream_text=False
             ):
                 gen_ids.append(tid)
                 entropies.append(h_f)

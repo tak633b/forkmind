@@ -49,7 +49,7 @@ _SCAN_BLOCK_TOKENS = 1024
 _RANGE_MIN_SCRIPT_SHARE = 0.9
 _RANGE_MIN_TOKENS = 8 * _SCAN_BLOCK_TOKENS
 _GROUP_MAX_ROWS = 32768
-_SELECTION_MAX_VOCAB_SHARE = 0.75
+_SELECTION_MAX_VOCAB_SHARE = 0.82
 # mlx: the multi-row quantized matmul kernels take output rows in whole tiles of 32
 _KERNEL_TILE_ROWS = 64
 # metal: the top-k kernels compile once per logit width
@@ -427,7 +427,7 @@ class DraftVocabulary:
             )
             for weight, scales, biases in selection.operands
         ]
-        logits = mx.concatenate(parts, axis=-1) * multiplier
+        logits = (parts[0] if len(parts) == 1 else mx.concatenate(parts, axis=-1)) * multiplier
         if softcap:
             logits = mx.tanh(logits / softcap) * softcap
         if selection.pad:

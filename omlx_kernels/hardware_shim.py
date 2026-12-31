@@ -13,7 +13,7 @@ def get_apple_gpu_generation() -> int:
     try:
         import mlx.core as mx
 
-        info = mx.metal.device_info()
+        info = mx.device_info() if hasattr(mx, "device_info") else mx.metal.device_info()
         arch = str(info.get("architecture", ""))
         m = re.search(r"g(\d+)", arch.lower())
         if m:
@@ -48,6 +48,35 @@ class _DisabledKernelStub:
         return _noop
 
 
-matrix_rows_qmm = _DisabledKernelStub()
+class _MatrixRowsQMMFallback(_DisabledKernelStub):
+    """Fallback to native mx.quantized_matmul for DraftVocabulary row-sliced scoring."""
+
+    def quantized_matmul(
+        self,
+        x: Any,
+        w: Any,
+        scales: Any,
+        biases: Any = None,
+        *,
+        group_size: int = 64,
+        bits: int = 4,
+        mode: str = "affine",
+        transpose: bool = True,
+    ) -> Any:
+        import mlx.core as mx
+
+        return mx.quantized_matmul(
+            x,
+            w,
+            scales,
+            biases,
+            transpose=transpose,
+            group_size=group_size,
+            bits=bits,
+            mode=mode,
+        )
+
+
+matrix_rows_qmm = _MatrixRowsQMMFallback()
 nax_skinny_qmm = _DisabledKernelStub()
 row_table_qmm = _DisabledKernelStub()

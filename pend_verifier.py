@@ -155,6 +155,39 @@ def pend_verify_from_stats(
     }
 
 
+_PEND_STATS_COMPILED = None
+
+
+def _pend_stats_compiled(v_logits: Any, draft_tokens: Any):
+    """Compiled MLX array ops for PEND verification statistics."""
+    import mlx.core as mx
+
+    global _PEND_STATS_COMPILED
+    if _PEND_STATS_COMPILED is None:
+        @mx.compile
+        def _impl(v_logits, draft_tokens):
+            logits = v_logits[0].astype(mx.float32)  # [V+1, vocab]
+            V = draft_tokens.shape[1]
+            top1_ids = mx.argmax(logits, axis=-1)  # [V+1]
+
+            # Top-2 values on the V draft positions (mx.topk is unsorted, so max/min gives top1/top2)
+            draft_logits = logits[:V]  # [V, vocab]
+            top2_vals = mx.topk(draft_logits, k=2, axis=-1)  # [V, 2]
+            top1_val = mx.max(top2_vals, axis=-1)  # [V]
+            top2_val = mx.min(top2_vals, axis=-1)  # [V]
+
+            d_ids = draft_tokens[0]  # [V]
+            d_val = mx.take_along_axis(draft_logits, d_ids[:, None], axis=-1)[:, 0]  # [V]
+
+            r_vals = mx.clip(1.0 - mx.exp(d_val - top1_val), 0.0, 1.0)
+            r_vals = mx.where(d_ids == top1_ids[:V], mx.zeros_like(r_vals), r_vals)
+            c_vals = mx.clip(1.0 - mx.exp(top2_val - top1_val), 0.0, 1.0)
+            return top1_ids, r_vals, c_vals
+
+        _PEND_STATS_COMPILED = _impl
+    return _PEND_STATS_COMPILED(v_logits, draft_tokens)
+
+
 def extract_pend_stats_mlx(v_logits: Any, draft_tokens: Any):
     """Build lazy MLX arrays `(top1_ids, r_vals, c_vals)` without full-vocab softmax.
 
@@ -162,22 +195,4 @@ def extract_pend_stats_mlx(v_logits: Any, draft_tokens: Any):
       q(d)/q(1) = exp(logit(d) - logit(top1))
       q(2)/q(1) = exp(logit(top2) - logit(top1))
     """
-    import mlx.core as mx
-
-    logits = v_logits[0].astype(mx.float32)  # [V+1, vocab]
-    V = int(draft_tokens.shape[1])
-    top1_ids = mx.argmax(logits, axis=-1)  # [V+1]
-
-    # Top-2 values on the V draft positions (mx.topk is unsorted, so max/min gives top1/top2)
-    draft_logits = logits[:V]  # [V, vocab]
-    top2_vals = mx.topk(draft_logits, k=2, axis=-1)  # [V, 2]
-    top1_val = mx.max(top2_vals, axis=-1)  # [V]
-    top2_val = mx.min(top2_vals, axis=-1)  # [V]
-
-    d_ids = draft_tokens[0]  # [V]
-    d_val = mx.take_along_axis(draft_logits, d_ids[:, None], axis=-1)[:, 0]  # [V]
-
-    r_vals = mx.clip(1.0 - mx.exp(d_val - top1_val), 0.0, 1.0)
-    r_vals = mx.where(d_ids == top1_ids[:V], mx.zeros_like(r_vals), r_vals)
-    c_vals = mx.clip(1.0 - mx.exp(top2_val - top1_val), 0.0, 1.0)
-    return top1_ids, r_vals, c_vals
+    return _pend_stats_compiled(v_logits, draft_tokens)

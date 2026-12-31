@@ -22,6 +22,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Optional
+from urllib.parse import parse_qs, urlparse
 
 from batcher import ContinuousBatchScheduler
 from compat_api import (
@@ -36,6 +37,7 @@ from embeddings import ForkMindEmbedder
 from engine import DEFAULT_DRAFT_DIR, DEFAULT_ENGRAM_ADAPTER, ForkMindEngine, GLIMMER_DIR, GLIMMER_LORA
 from harness import ForkMindHarness
 from memory_sleep import MemTSleepManager
+from ontology_sqlite import OntologySQLiteStore
 from profiles import clean_model_output, format_chat_with_boundary
 from rescue import KnowledgeRescue, PeerOracleClient, SearXNGClient
 from structured import extract_and_validate_json, parse_tool_calls, prepare_messages_for_tools_and_schema
@@ -158,9 +160,14 @@ class ForkMindState:
         mem_path = memory_dir or str(Path(__file__).resolve().parent / "memory_store")
         self.engine.init_gradient_memory(mem_path)
         self._last_gm_sleep: Optional[dict] = None
+        self.ontology = OntologySQLiteStore(Path(mem_path) / "ontology.sqlite3")
 
         def _on_sleep_consolidate(cards: list[dict]) -> None:
             self.add_knowledge_dir(str(Path(mem_path) / "udr_cards"))
+            try:
+                self.ontology.ingest_memt_cards(cards)
+            except Exception:
+                pass
             try:
                 docs = [f"{c['topic']}: {c['fact']}" for c in cards if c.get("fact")]
                 if docs:
@@ -255,10 +262,13 @@ def make_handler(state: ForkMindState):
             self.wfile.write(raw)
 
         def do_GET(self):
-            if self.path in ("/", "/ui", "/dashboard"):
+            parsed = urlparse(self.path)
+            path = parsed.path
+            qs = parse_qs(parsed.query)
+            if path in ("/", "/ui", "/dashboard"):
                 self._send_html(DASHBOARD_HTML)
                 return
-            if self.path == "/health":
+            if path == "/health":
                 self._send_json(200, {
                     "status": "ok",
                     "engine": "ForkMind-v2.0",
@@ -291,15 +301,41 @@ def make_handler(state: ForkMindState):
                     "engram_stats": state.engine.engram.stats if state.engine.engram else {},
                     "rescue_stats": state.rescue.stats,
                 })
-            elif self.path == "/v1/memory/stats":
+            elif path == "/v1/memory/stats":
                 self._send_json(200, {
                     "stats": state.memory.stats,
                     "gradient_memory": state.gradient_memory_stats(),
+                    "ontology": state.ontology.stats(),
                     "cards": state.memory.cards[-30:],
                 })
-            elif self.path == "/v1/models":
+            elif path == "/v1/memory/ontology/query":
+                subj = qs.get("subject", [None])[0]
+                rel = qs.get("relation", [None])[0]
+                obj = qs.get("object", [None])[0]
+                as_of = qs.get("as_of", [None])[0]
+                inferred_raw = qs.get("inferred", ["true"])[0]
+                include_inferred = str(inferred_raw).strip().lower() not in ("0", "false", "no")
+                max_hops = int(qs.get("max_hops", ["3"])[0])
+                facts = state.ontology.query_facts(
+                    subject_id=subj,
+                    relation=rel,
+                    object_id=obj,
+                    as_of=as_of,
+                    include_inferred=include_inferred,
+                    max_hops=max_hops,
+                )
+                self._send_json(200, {"facts": facts, "count": len(facts)})
+            elif path == "/v1/memory/ontology/search":
+                q = qs.get("q", [""])[0]
+                top_k = int(qs.get("top_k", ["5"])[0])
+                as_of = qs.get("as_of", [None])[0]
+                hits = state.ontology.search(q, top_k=top_k, as_of=as_of)
+                self._send_json(200, {"hits": hits, "count": len(hits)})
+            elif path == "/v1/memory/ontology/stats":
+                self._send_json(200, state.ontology.stats())
+            elif path == "/v1/models":
                 self._send_json(200, {"object": "list", "data": MODELS})
-            elif self.path == "/v1/stats":
+            elif path == "/v1/stats":
                 self._send_json(200, {
                     "engine": "ForkMind-v2.0",
                     "served_model": primary_id,
@@ -360,6 +396,43 @@ def make_handler(state: ForkMindState):
                 res = state.memory.run_sleep(force=bool(body.get("force", False)))
                 res["gradient_memory"] = state.gradient_memory_stats()
                 self._send_json(200, res)
+                return
+
+            if self.path == "/v1/memory/ontology/assert":
+                try:
+                    subj_id = str(body.get("subject_id") or body.get("subject") or "").strip()
+                    if subj_id and body.get("subject_name"):
+                        state.ontology.upsert_entity(
+                            entity_id=subj_id,
+                            name=str(body["subject_name"]),
+                            class_name=str(body.get("subject_class") or "Entity"),
+                            summary=str(body.get("subject_summary") or ""),
+                            aliases=body.get("subject_aliases"),
+                        )
+                    obj_id = body.get("object_id") if body.get("object_id") is not None else body.get("object")
+                    if obj_id and body.get("object_name"):
+                        state.ontology.upsert_entity(
+                            entity_id=str(obj_id),
+                            name=str(body["object_name"]),
+                            class_name=str(body.get("object_class") or "Entity"),
+                            summary=str(body.get("object_summary") or ""),
+                            aliases=body.get("object_aliases"),
+                        )
+                    res = state.ontology.assert_fact(
+                        subject_id=subj_id,
+                        relation=str(body.get("relation") or "").strip(),
+                        object_id=str(obj_id) if obj_id is not None else None,
+                        object_literal=body.get("object_literal"),
+                        valid_from=body.get("valid_from"),
+                        recorded_at=body.get("recorded_at"),
+                        source=str(body.get("source") or "user"),
+                        trust=int(body.get("trust", 3)),
+                        confidence=float(body.get("confidence", 1.0)),
+                        supersede=body.get("supersede"),
+                    )
+                    self._send_json(200, res)
+                except ValueError as e:
+                    self._send_json(400, {"error": str(e)})
                 return
 
             if self.path == "/v1/embeddings":

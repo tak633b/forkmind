@@ -32,12 +32,15 @@ GLIMMER_LORA = "/Users/tak633b/projects/glimmer15-upgrade/runs/glimmer15_v4_mlx"
 DEFAULT_DRAFT_DIR = "/Users/tak633b/projects/glimmer15-upgrade/models/ja-dflash2-v2-bf16"
 DFLASH_REPO = "/Users/tak633b/projects/glimmer15-upgrade/dflash-repo"
 
-if os.path.isdir(DFLASH_REPO) and DFLASH_REPO not in sys.path:
-    sys.path.insert(0, DFLASH_REPO)
 try:
-    from dflash import model_mlx as dflash_mlx
+    import dflash_mlx as dflash_mlx
 except Exception:
-    dflash_mlx = None
+    if os.path.isdir(DFLASH_REPO) and DFLASH_REPO not in sys.path:
+        sys.path.insert(0, DFLASH_REPO)
+    try:
+        from dflash import model_mlx as dflash_mlx
+    except Exception:
+        dflash_mlx = None
 
 try:
     from engram import DEFAULT_ADAPTER_PATH as DEFAULT_ENGRAM_ADAPTER, ForkMindEngram
@@ -114,6 +117,7 @@ class ForkMindEngine:
         model_dir: str = GLIMMER_DIR,
         adapter_path: Optional[str] = GLIMMER_LORA,
         draft_model_dir: Optional[str] = None,
+        draft_block_size: Optional[int] = None,
         engram_adapter_path: Optional[str] = None,
         cache_dir: Optional[str] = None,
         kv_bits: Optional[int] = None,
@@ -154,12 +158,13 @@ class ForkMindEngine:
         self.draft_hidden_tail = 128
         if draft_model_dir and os.path.isdir(draft_model_dir) and dflash_mlx is not None:
             try:
-                draft_cand = self._load_dflash2(Path(draft_model_dir))
+                draft_cand = self._load_dflash2(Path(draft_model_dir), block_size=draft_block_size)
                 if self.profile.hidden_size == 0 or draft_cand.config.hidden_size == self.profile.hidden_size:
                     dflash_mlx._patch_model(self.model, draft_cand.config.target_layer_ids)
                     draft_cand.bind(self.model)
                     self.draft = draft_cand
-            except Exception:
+            except Exception as _df_err:
+                print(f"[ForkMindEngine] DFlash-2 load skipped: {_df_err}", file=sys.stderr)
                 self.draft = None
 
         self.cartridges: dict[str, KVSnapshot] = {}
@@ -357,11 +362,12 @@ class ForkMindEngine:
             return None
 
     @staticmethod
-    def _load_dflash2(draft_dir: Path):
+    def _load_dflash2(draft_dir: Path, block_size: Optional[int] = None):
         cfg = json.loads((draft_dir / "config.json").read_text())
         df = cfg.get("dflash_config", {})
         rope = cfg.get("rope_parameters") or cfg.get("rope_scaling")
         layer_types = tuple(cfg.get("layer_types") or ["full_attention"] * cfg["num_hidden_layers"])
+        eff_block = int(block_size) if block_size is not None else int(df.get("block_size", 16))
         config = dflash_mlx.DFlashConfig(
             hidden_size=cfg["hidden_size"],
             num_hidden_layers=cfg["num_hidden_layers"],
@@ -373,7 +379,7 @@ class ForkMindEngine:
             rms_norm_eps=cfg["rms_norm_eps"],
             rope_theta=cfg.get("rope_theta", (rope or {}).get("rope_theta", 10000.0)),
             max_position_embeddings=cfg["max_position_embeddings"],
-            block_size=int(df.get("block_size", 16)),
+            block_size=eff_block,
             target_layer_ids=tuple(df["target_layer_ids"]),
             num_target_layers=cfg["num_target_layers"],
             mask_token_id=df["mask_token_id"],
@@ -396,15 +402,32 @@ class ForkMindEngine:
                 weights[f"{key}.weight"] = weights.pop(key)
         model = dflash_mlx.DFlash2DraftModel(config)
         model.eval()
-        model.load_weights(list(weights.items()))
-        # In-memory 4-bit quantization of draft Linear layers (keep candidate_selector intact):
-        # cuts draft propose latency by ~3x (18.9ms -> ~6.2ms) with zero acceptance-rate loss!
-        nn.quantize(
-            model,
-            group_size=64,
-            bits=4,
-            class_predicate=lambda p, m: isinstance(m, nn.Linear) and "candidate_selector" not in p,
-        )
+        qcfg = cfg.get("quantization") or cfg.get("quantization_config") or {}
+        q_bases = {k[:-7] for k in weights if k.endswith(".scales")}
+        if q_bases:
+            # Pre-quantized MLX DFlash-2 checkpoint (e.g. ja-dflash2-v2-mlx-4bit):
+            # quantize matching Linear modules BEFORE loading quantized weights.
+            gs = int(qcfg.get("group_size", 64))
+            bits = int(qcfg.get("bits", 4))
+            mode = str(qcfg.get("mode", "affine"))
+            nn.quantize(
+                model,
+                group_size=gs,
+                bits=bits,
+                mode=mode,
+                class_predicate=lambda p, m: isinstance(m, nn.Linear) and p in q_bases,
+            )
+            model.load_weights(list(weights.items()))
+        else:
+            model.load_weights(list(weights.items()))
+            # In-memory 4-bit quantization of BF16 draft Linear layers (keep candidate_selector intact):
+            # cuts draft propose latency by ~3x (18.9ms -> ~6.2ms) with zero acceptance-rate loss!
+            nn.quantize(
+                model,
+                group_size=64,
+                bits=4,
+                class_predicate=lambda p, m: isinstance(m, nn.Linear) and "candidate_selector" not in p,
+            )
         mx.eval(model.parameters())
         return model
 

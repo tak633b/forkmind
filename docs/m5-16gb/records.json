@@ -36,6 +36,7 @@
   "swapout_gib": 57.8,
   "n2tps": 57.5,
   "id": "0",
+  "thinking": "off",
   "weights_added_gib": 5.29,
   "questions": [
    {
@@ -277,6 +278,7 @@
   "swapout_gib": 0.1,
   "n2tps": 60.5,
   "id": "1",
+  "thinking": "medium",
   "weights_added_gib": 0,
   "questions": [
    {
@@ -517,6 +519,7 @@
   "swapout_gib": 57.9,
   "n2tps": 61.0,
   "id": "9",
+  "thinking": "off",
   "weights_added_gib": 0,
   "questions": [
    {
@@ -758,6 +761,7 @@
   "swapout_gib": 162.4,
   "n2tps": 64.4,
   "id": "2",
+  "thinking": "off",
   "weights_added_gib": 0,
   "questions": [
    {
@@ -1003,6 +1007,7 @@
   "swapout_gib": 15.3,
   "n2tps": 55.9,
   "id": "4",
+  "thinking": "default (on)",
   "weights_added_gib": 2.55,
   "questions": [
    {
@@ -1260,6 +1265,7 @@
   "swap_end": 409,
   "swapout_gib": 2.5,
   "id": "5",
+  "thinking": "xhigh",
   "weights_added_gib": 7.15,
   "questions": [
    {
@@ -1516,6 +1522,7 @@
   "swap_end": 414,
   "swapout_gib": 3.6,
   "id": "7",
+  "thinking": "default (on)",
   "weights_added_gib": 8.49,
   "questions": [
    {
@@ -1760,6 +1767,7 @@
   "swapout_gib": 72.3,
   "n2tps": 59.1,
   "id": "3",
+  "thinking": "default (on)",
   "weights_added_gib": 5.29,
   "questions": [
    {
@@ -1967,8 +1975,9 @@
  {
   "name": "c08_gemma4_12b",
   "n": 20,
-  "score": 3,
+  "score": 4,
   "passed": [
+   "13",
    "19",
    "123",
    "161"
@@ -2003,17 +2012,19 @@
   "swap_end": 897,
   "swapout_gib": 4.3,
   "id": "8",
+  "thinking": "off",
   "weights_added_gib": 6.5,
   "questions": [
    {
     "task": "13",
-    "ok": false,
+    "ok": true,
     "sec": 117.36,
     "branches": 2,
     "stage1": 54.769,
     "stage2": 62.574,
     "judge": "self",
-    "err": "TimeoutError"
+    "err": "",
+    "note": "regraded: first grading hit the 8s limit"
    },
    {
     "task": "15",
@@ -2259,6 +2270,7 @@
   "swapout_gib": 93.5,
   "n2tps": 54.3,
   "id": "14",
+  "thinking": "medium",
   "weights_added_gib": 5.12,
   "questions": [
    {
@@ -2458,6 +2470,7 @@
   "swapout_gib": 4.8,
   "n2tps": 82.7,
   "id": "15",
+  "thinking": "medium",
   "weights_added_gib": 0,
   "questions": [
    {
@@ -2717,6 +2730,7 @@
   "swapout_gib": 6.2,
   "n2tps": null,
   "id": "6",
+  "thinking": "xhigh",
   "weights_added_gib": 5.58,
   "questions": [
    {
@@ -2976,6 +2990,7 @@
   "swapout_gib": 2.8,
   "n2tps": 81.0,
   "id": "10",
+  "thinking": "default (on)",
   "weights_added_gib": 2.57,
   "questions": [
    {
@@ -3233,6 +3248,7 @@
   "swap_end": -453,
   "swapout_gib": 0.1,
   "id": "11",
+  "thinking": "default (on)",
   "weights_added_gib": 5.74,
   "questions": [
    {
@@ -3490,6 +3506,7 @@
   "swap_end": 301,
   "swapout_gib": 1.2,
   "id": "12",
+  "thinking": "default (effort 0.9)",
   "weights_added_gib": 5.32,
   "questions": [
    {
@@ -3747,6 +3764,7 @@
   "swap_end": -648,
   "swapout_gib": 21.5,
   "id": "18a",
+  "thinking": "xhigh",
   "weights_added_gib": 10.02,
   "questions": [
    {
@@ -3948,6 +3966,744 @@
     "stage2": null,
     "judge": "",
     "err": "EmptyCode"
+   }
+  ]
+ },
+ {
+  "name": "c10s_dory2_4b_off",
+  "n": 20,
+  "score": 3,
+  "passed": [
+   "19",
+   "129",
+   "313"
+  ],
+  "avg": 32.0,
+  "max": 67.93,
+  "s1": 15.0,
+  "s1max": 44.182,
+  "s2": 16.9,
+  "s2max": 26.073,
+  "dropped": 0,
+  "both": 0,
+  "selfjudge": [],
+  "empty": [],
+  "tps": 22.9,
+  "jtps": null,
+  "out_tok": 226.0,
+  "think": 0,
+  "nsolve": 40,
+  "err": [],
+  "fp_peak": [
+   6035,
+   947,
+   1000
+  ],
+  "mem_gib": 10.3,
+  "swap_max": 1897,
+  "swap_end": 419,
+  "swapout_gib": 4.3,
+  "n2tps": 64.6,
+  "id": "10s",
+  "thinking": "off: --reasoning off",
+  "weights_added_gib": 2.57,
+  "questions": [
+   {
+    "task": "13",
+    "ok": false,
+    "sec": 40.16,
+    "branches": 2,
+    "stage1": 19.038,
+    "stage2": 21.093,
+    "judge": "custom",
+    "err": "TimeoutError"
+   },
+   {
+    "task": "15",
+    "ok": false,
+    "sec": 32.11,
+    "branches": 2,
+    "stage1": 13.77,
+    "stage2": 18.318,
+    "judge": "custom",
+    "err": "FAILED (failures=1)"
+   },
+   {
+    "task": "17",
+    "ok": false,
+    "sec": 21.68,
+    "branches": 2,
+    "stage1": 9.003,
+    "stage2": 12.675,
+    "judge": "custom",
+    "err": "FAILED (failures=3)"
+   },
+   {
+    "task": "19",
+    "ok": true,
+    "sec": 20.22,
+    "branches": 2,
+    "stage1": 7.233,
+    "stage2": 12.981,
+    "judge": "custom",
+    "err": ""
+   },
+   {
+    "task": "120",
+    "ok": false,
+    "sec": 25.08,
+    "branches": 2,
+    "stage1": 11.363,
+    "stage2": 13.697,
+    "judge": "custom",
+    "err": "FAILED (failures=2)"
+   },
+   {
+    "task": "123",
+    "ok": false,
+    "sec": 24.34,
+    "branches": 2,
+    "stage1": 10.699,
+    "stage2": 13.635,
+    "judge": "custom",
+    "err": "FAILED (errors=3)"
+   },
+   {
+    "task": "129",
+    "ok": true,
+    "sec": 45.22,
+    "branches": 2,
+    "stage1": 29.59,
+    "stage2": 15.611,
+    "judge": "custom",
+    "err": ""
+   },
+   {
+    "task": "147",
+    "ok": false,
+    "sec": 21.27,
+    "branches": 2,
+    "stage1": 7.976,
+    "stage2": 13.282,
+    "judge": "custom",
+    "err": "FAILED (failures=1)"
+   },
+   {
+    "task": "161",
+    "ok": false,
+    "sec": 35.72,
+    "branches": 2,
+    "stage1": 17.742,
+    "stage2": 17.968,
+    "judge": "custom",
+    "err": "FAILED (failures=1)"
+   },
+   {
+    "task": "211",
+    "ok": false,
+    "sec": 27.81,
+    "branches": 2,
+    "stage1": 12.175,
+    "stage2": 15.63,
+    "judge": "custom",
+    "err": "FAILED (errors=5)"
+   },
+   {
+    "task": "273",
+    "ok": false,
+    "sec": 40.46,
+    "branches": 2,
+    "stage1": 19.039,
+    "stage2": 21.412,
+    "judge": "custom",
+    "err": "FAILED (failures=1, errors=3)"
+   },
+   {
+    "task": "274",
+    "ok": false,
+    "sec": 53.8,
+    "branches": 2,
+    "stage1": 27.709,
+    "stage2": 26.073,
+    "judge": "custom",
+    "err": "SyntaxError: invalid syntax"
+   },
+   {
+    "task": "287",
+    "ok": false,
+    "sec": 27.16,
+    "branches": 2,
+    "stage1": 8.01,
+    "stage2": 19.138,
+    "judge": "custom",
+    "err": "FAILED (failures=5)"
+   },
+   {
+    "task": "308",
+    "ok": false,
+    "sec": 39.77,
+    "branches": 2,
+    "stage1": 17.601,
+    "stage2": 22.161,
+    "judge": "custom",
+    "err": "FAILED (failures=4)"
+   },
+   {
+    "task": "310",
+    "ok": false,
+    "sec": 29.76,
+    "branches": 2,
+    "stage1": 13.803,
+    "stage2": 15.95,
+    "judge": "custom",
+    "err": "FAILED (failures=1)"
+   },
+   {
+    "task": "313",
+    "ok": true,
+    "sec": 67.93,
+    "branches": 2,
+    "stage1": 44.182,
+    "stage2": 23.705,
+    "judge": "custom",
+    "err": ""
+   },
+   {
+    "task": "324",
+    "ok": false,
+    "sec": 21.84,
+    "branches": 2,
+    "stage1": 6.931,
+    "stage2": 14.907,
+    "judge": "custom",
+    "err": "FAILED (failures=4)"
+   },
+   {
+    "task": "326",
+    "ok": false,
+    "sec": 23.69,
+    "branches": 2,
+    "stage1": 8.734,
+    "stage2": 14.949,
+    "judge": "custom",
+    "err": "FAILED (failures=3)"
+   },
+   {
+    "task": "346",
+    "ok": false,
+    "sec": 23.01,
+    "branches": 2,
+    "stage1": 7.066,
+    "stage2": 15.933,
+    "judge": "custom",
+    "err": "sys:1: ResourceWarning: unclosed file <_io.BufferedReader name=5>"
+   },
+   {
+    "task": "368",
+    "ok": false,
+    "sec": 18.84,
+    "branches": 2,
+    "stage1": 8.973,
+    "stage2": 9.858,
+    "judge": "custom",
+    "err": "FAILED (failures=1)"
+   }
+  ]
+ },
+ {
+  "name": "c12s_majorana1_b256",
+  "n": 20,
+  "score": 2,
+  "passed": [
+   "19",
+   "129"
+  ],
+  "avg": 99.7,
+  "max": 152.19,
+  "s1": 58.9,
+  "s1max": 90.141,
+  "s2": 43.3,
+  "s2max": 62.041,
+  "dropped": 13,
+  "both": 4,
+  "selfjudge": [
+   "19",
+   "120",
+   "123",
+   "129"
+  ],
+  "empty": [
+   "13",
+   "273",
+   "274",
+   "308"
+  ],
+  "tps": 11.0,
+  "jtps": 22.3,
+  "out_tok": 562,
+  "think": 40,
+  "nsolve": 40,
+  "err": [
+   "client gone"
+  ],
+  "fp_peak": [
+   1879,
+   1407
+  ],
+  "mem_gib": 8.5,
+  "swap_max": 175,
+  "swap_end": 97,
+  "swapout_gib": 1.7,
+  "id": "12s",
+  "thinking": "shortened: --reasoning-effort none --reasoning-budget 256",
+  "weights_added_gib": 5.32,
+  "questions": [
+   {
+    "task": "13",
+    "ok": false,
+    "sec": 90.02,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "15",
+    "ok": false,
+    "sec": 128.72,
+    "branches": 1,
+    "stage1": 80.052,
+    "stage2": 48.653,
+    "judge": "custom",
+    "err": "FAILED (failures=1)"
+   },
+   {
+    "task": "17",
+    "ok": false,
+    "sec": 112.75,
+    "branches": 2,
+    "stage1": 65.524,
+    "stage2": 47.216,
+    "judge": "custom",
+    "err": "FAILED (failures=3)"
+   },
+   {
+    "task": "19",
+    "ok": true,
+    "sec": 104.8,
+    "branches": 2,
+    "stage1": 43.967,
+    "stage2": 60.834,
+    "judge": "self",
+    "err": ""
+   },
+   {
+    "task": "120",
+    "ok": false,
+    "sec": 119.63,
+    "branches": 2,
+    "stage1": 58.488,
+    "stage2": 61.135,
+    "judge": "self",
+    "err": "FAILED (failures=2)"
+   },
+   {
+    "task": "123",
+    "ok": false,
+    "sec": 125.15,
+    "branches": 2,
+    "stage1": 63.789,
+    "stage2": 61.359,
+    "judge": "self",
+    "err": "FAILED (failures=1)"
+   },
+   {
+    "task": "129",
+    "ok": true,
+    "sec": 152.19,
+    "branches": 1,
+    "stage1": 90.141,
+    "stage2": 62.041,
+    "judge": "self",
+    "err": ""
+   },
+   {
+    "task": "147",
+    "ok": false,
+    "sec": 64.71,
+    "branches": 2,
+    "stage1": 40.944,
+    "stage2": 23.755,
+    "judge": "custom",
+    "err": "SyntaxError: invalid character '’' (U+2019)"
+   },
+   {
+    "task": "161",
+    "ok": false,
+    "sec": 117.87,
+    "branches": 1,
+    "stage1": 73.011,
+    "stage2": 44.835,
+    "judge": "custom",
+    "err": "FAILED (errors=2)"
+   },
+   {
+    "task": "211",
+    "ok": false,
+    "sec": 122.78,
+    "branches": 1,
+    "stage1": 74.315,
+    "stage2": 48.441,
+    "judge": "custom",
+    "err": "FAILED (errors=5)"
+   },
+   {
+    "task": "273",
+    "ok": false,
+    "sec": 90.01,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "274",
+    "ok": false,
+    "sec": 90.01,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "287",
+    "ok": false,
+    "sec": 74.58,
+    "branches": 2,
+    "stage1": 43.69,
+    "stage2": 30.871,
+    "judge": "custom",
+    "err": "FAILED (failures=5)"
+   },
+   {
+    "task": "308",
+    "ok": false,
+    "sec": 90.02,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "310",
+    "ok": false,
+    "sec": 112.01,
+    "branches": 1,
+    "stage1": 70.059,
+    "stage2": 41.93,
+    "judge": "custom",
+    "err": "FAILED (failures=1)"
+   },
+   {
+    "task": "313",
+    "ok": false,
+    "sec": 100.56,
+    "branches": 2,
+    "stage1": 59.299,
+    "stage2": 41.247,
+    "judge": "custom",
+    "err": "FAILED (errors=5)"
+   },
+   {
+    "task": "324",
+    "ok": false,
+    "sec": 70.31,
+    "branches": 2,
+    "stage1": 41.386,
+    "stage2": 28.916,
+    "judge": "custom",
+    "err": "FAILED (failures=4)"
+   },
+   {
+    "task": "326",
+    "ok": false,
+    "sec": 75.93,
+    "branches": 2,
+    "stage1": 45.053,
+    "stage2": 30.863,
+    "judge": "custom",
+    "err": "FAILED (failures=3)"
+   },
+   {
+    "task": "346",
+    "ok": false,
+    "sec": 66.38,
+    "branches": 2,
+    "stage1": 39.755,
+    "stage2": 26.62,
+    "judge": "custom",
+    "err": "FAILED (errors=1)"
+   },
+   {
+    "task": "368",
+    "ok": false,
+    "sec": 85.99,
+    "branches": 2,
+    "stage1": 52.652,
+    "stage2": 33.319,
+    "judge": "custom",
+    "err": "FAILED (errors=1)"
+   }
+  ]
+ },
+ {
+  "name": "c18as_glimmer_low",
+  "n": 20,
+  "score": 5,
+  "passed": [
+   "13",
+   "19",
+   "147",
+   "161",
+   "308"
+  ],
+  "avg": 79.2,
+  "max": 118.83,
+  "s1": 53.0,
+  "s1max": 86.097,
+  "s2": 24.2,
+  "s2max": 35.232,
+  "dropped": 10,
+  "both": 3,
+  "selfjudge": [],
+  "empty": [
+   "15",
+   "129",
+   "313"
+  ],
+  "tps": 10.4,
+  "jtps": 21.8,
+  "out_tok": 449.0,
+  "think": 40,
+  "nsolve": 40,
+  "err": [
+   "client gone"
+  ],
+  "fp_peak": [
+   851,
+   850
+  ],
+  "mem_gib": 11.7,
+  "swap_max": 1313,
+  "swap_end": 836,
+  "swapout_gib": 27.3,
+  "id": "18as",
+  "thinking": "shortened: --reasoning-effort low",
+  "weights_added_gib": 10.02,
+  "questions": [
+   {
+    "task": "13",
+    "ok": true,
+    "sec": 96.67,
+    "branches": 2,
+    "stage1": 61.323,
+    "stage2": 35.232,
+    "judge": "custom",
+    "err": ""
+   },
+   {
+    "task": "15",
+    "ok": false,
+    "sec": 90.07,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "17",
+    "ok": false,
+    "sec": 77.84,
+    "branches": 2,
+    "stage1": 50.294,
+    "stage2": 27.464,
+    "judge": "custom",
+    "err": "FAILED (failures=3)"
+   },
+   {
+    "task": "19",
+    "ok": true,
+    "sec": 57.37,
+    "branches": 2,
+    "stage1": 40.732,
+    "stage2": 16.606,
+    "judge": "custom",
+    "err": ""
+   },
+   {
+    "task": "120",
+    "ok": false,
+    "sec": 49.25,
+    "branches": 2,
+    "stage1": 33.513,
+    "stage2": 15.7,
+    "judge": "custom",
+    "err": "FAILED (failures=2)"
+   },
+   {
+    "task": "123",
+    "ok": false,
+    "sec": 105.43,
+    "branches": 1,
+    "stage1": 79.379,
+    "stage2": 26.015,
+    "judge": "custom",
+    "err": "FAILED (failures=1)"
+   },
+   {
+    "task": "129",
+    "ok": false,
+    "sec": 90.07,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "147",
+    "ok": true,
+    "sec": 88.55,
+    "branches": 2,
+    "stage1": 56.105,
+    "stage2": 32.406,
+    "judge": "custom",
+    "err": ""
+   },
+   {
+    "task": "161",
+    "ok": true,
+    "sec": 97.74,
+    "branches": 1,
+    "stage1": 70.827,
+    "stage2": 26.834,
+    "judge": "custom",
+    "err": ""
+   },
+   {
+    "task": "211",
+    "ok": false,
+    "sec": 69.51,
+    "branches": 2,
+    "stage1": 43.047,
+    "stage2": 26.389,
+    "judge": "custom",
+    "err": "FAILED (errors=5)"
+   },
+   {
+    "task": "273",
+    "ok": false,
+    "sec": 85.76,
+    "branches": 2,
+    "stage1": 61.088,
+    "stage2": 24.61,
+    "judge": "custom",
+    "err": "FAILED (failures=1, errors=3)"
+   },
+   {
+    "task": "274",
+    "ok": false,
+    "sec": 118.83,
+    "branches": 1,
+    "stage1": 86.097,
+    "stage2": 32.662,
+    "judge": "custom",
+    "err": "FAILED (errors=6)"
+   },
+   {
+    "task": "287",
+    "ok": false,
+    "sec": 66.89,
+    "branches": 2,
+    "stage1": 37.701,
+    "stage2": 29.109,
+    "judge": "custom",
+    "err": "FAILED (failures=5)"
+   },
+   {
+    "task": "308",
+    "ok": true,
+    "sec": 70.81,
+    "branches": 2,
+    "stage1": 48.975,
+    "stage2": 21.743,
+    "judge": "custom",
+    "err": ""
+   },
+   {
+    "task": "310",
+    "ok": false,
+    "sec": 110.86,
+    "branches": 1,
+    "stage1": 79.457,
+    "stage2": 31.313,
+    "judge": "custom",
+    "err": "FAILED (failures=1)"
+   },
+   {
+    "task": "313",
+    "ok": false,
+    "sec": 90.07,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "324",
+    "ok": false,
+    "sec": 57.39,
+    "branches": 2,
+    "stage1": 40.462,
+    "stage2": 16.869,
+    "judge": "custom",
+    "err": "FAILED (failures=4)"
+   },
+   {
+    "task": "326",
+    "ok": false,
+    "sec": 83.4,
+    "branches": 2,
+    "stage1": 60.189,
+    "stage2": 23.142,
+    "judge": "custom",
+    "err": "FAILED (failures=4)"
+   },
+   {
+    "task": "346",
+    "ok": false,
+    "sec": 46.29,
+    "branches": 2,
+    "stage1": 31.639,
+    "stage2": 14.593,
+    "judge": "custom",
+    "err": "FAILED (errors=1)"
+   },
+   {
+    "task": "368",
+    "ok": false,
+    "sec": 30.73,
+    "branches": 2,
+    "stage1": 20.217,
+    "stage2": 10.485,
+    "judge": "custom",
+    "err": "FAILED (failures=1)"
    }
   ]
  }

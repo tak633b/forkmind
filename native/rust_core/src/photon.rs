@@ -4,6 +4,7 @@ use crate::blood_ffi::{self, PhotonPlan};
 
 #[derive(Debug, Clone)]
 pub struct AgentSlot {
+    #[allow(dead_code)]
     pub agent_id: u32,
     pub context_tokens: u32,
     pub plan: PhotonPlan,

@@ -5,6 +5,8 @@ mod blood_ffi;
 mod glimmer;
 mod loader;
 mod photon;
+mod server;
+mod tokenizer;
 
 use std::ffi::{CStr, CString};
 use std::path::Path;
@@ -62,6 +64,17 @@ fn main() {
     }
 
     let args: Vec<String> = std::env::args().collect();
+    if args.len() >= 4 && args[1] == "serve" {
+        let model_dir = Path::new(&args[2]);
+        let port: u16 = args[3].parse().unwrap_or(18990);
+        let draft_dir = args.get(4).filter(|s| !s.is_empty() && *s != "-").map(Path::new);
+        let block_size: u32 = args.get(5).and_then(|s| s.parse().ok()).unwrap_or(8);
+        let use_pend: bool = args.get(6).map(|s| s == "pend" || s == "1").unwrap_or(false);
+        let metallib = Path::new("../metal/forkmind.metallib");
+        server::run_server("127.0.0.1", port, metallib, model_dir, draft_dir, block_size, use_pend);
+        unsafe { blood_ffi::blood_thread_leave() };
+        return;
+    }
     if args.len() >= 5 && args[1] == "--generate" {
         let model_dir = Path::new(&args[2]);
         let prompt_ids: Vec<u32> = args[3]
@@ -69,8 +82,11 @@ fn main() {
             .filter_map(|s| s.trim().parse::<u32>().ok())
             .collect();
         let max_new: usize = args[4].parse().unwrap_or(24);
+        let draft_dir = args.get(5).filter(|s| !s.is_empty() && *s != "-").map(Path::new);
+        let block_size: u32 = args.get(6).and_then(|s| s.parse().ok()).unwrap_or(8);
+        let use_pend: bool = args.get(7).map(|s| s == "pend" || s == "1").unwrap_or(false);
         let metallib = Path::new("../metal/forkmind.metallib");
-        glimmer::run_native_generate(metallib, model_dir, &prompt_ids, max_new);
+        glimmer::run_native_generate(metallib, model_dir, draft_dir, &prompt_ids, max_new, block_size, use_pend);
         unsafe { blood_ffi::blood_thread_leave() };
         return;
     }

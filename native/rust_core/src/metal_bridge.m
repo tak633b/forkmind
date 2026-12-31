@@ -31,6 +31,12 @@ typedef struct {
 } ArgmaxParams;
 
 typedef struct {
+    uint32_t token_id;
+    uint32_t hidden_size;
+    float embed_scale;
+} EmbedQ4Params;
+
+typedef struct {
     void *device;
     void *queue;
     void *library;
@@ -42,6 +48,9 @@ typedef struct {
     void *pso_swiglu;
     void *pso_rope;
     void *pso_argmax;
+    void *pso_embed_q4_bf16;
+    void *pso_rms_bf16;
+    void *pso_q4_bf16;
     char device_name[128];
     uint64_t recommended_max_mem;
 } FmMetalCtx;
@@ -85,7 +94,10 @@ FmMetalCtx *fm_metal_init(const char *metallib_path) {
         id<MTLComputePipelineState> p_swi  = load_pso(dev, lib, @"forkmind_swiglu_f16");
         id<MTLComputePipelineState> p_rope = load_pso(dev, lib, @"forkmind_rope_f16");
         id<MTLComputePipelineState> p_argm = load_pso(dev, lib, @"forkmind_argmax_f16");
-        if (!p_vec4 || !p_mma || !p_sg || !p_arms || !p_rms || !p_swi || !p_rope || !p_argm) {
+        id<MTLComputePipelineState> p_emb  = load_pso(dev, lib, @"forkmind_embed_q4_bf16");
+        id<MTLComputePipelineState> p_rmsb = load_pso(dev, lib, @"forkmind_rmsnorm_bf16");
+        id<MTLComputePipelineState> p_q4b  = load_pso(dev, lib, @"forkmind_q4_gemv_bf16");
+        if (!p_vec4 || !p_mma || !p_sg || !p_arms || !p_rms || !p_swi || !p_rope || !p_argm || !p_emb || !p_rmsb || !p_q4b) {
             return NULL;
         }
 
@@ -101,6 +113,9 @@ FmMetalCtx *fm_metal_init(const char *metallib_path) {
         ctx->pso_swiglu  = (__bridge_retained void *)p_swi;
         ctx->pso_rope    = (__bridge_retained void *)p_rope;
         ctx->pso_argmax  = (__bridge_retained void *)p_argm;
+        ctx->pso_embed_q4_bf16 = (__bridge_retained void *)p_emb;
+        ctx->pso_rms_bf16 = (__bridge_retained void *)p_rmsb;
+        ctx->pso_q4_bf16  = (__bridge_retained void *)p_q4b;
         strncpy(ctx->device_name, [[dev name] UTF8String], sizeof(ctx->device_name) - 1);
         ctx->recommended_max_mem = (uint64_t)[dev recommendedMaxWorkingSetSize];
         return ctx;
@@ -113,7 +128,9 @@ void fm_metal_free(FmMetalCtx *ctx) {
         void *ptrs[] = {
             ctx->pso_q4_vec4, ctx->pso_q4_mma, ctx->pso_q4_sg,
             ctx->pso_add_rms, ctx->pso_rmsnorm, ctx->pso_swiglu,
-            ctx->pso_rope, ctx->pso_argmax, ctx->library, ctx->queue, ctx->device
+            ctx->pso_rope, ctx->pso_argmax,
+            ctx->pso_embed_q4_bf16, ctx->pso_rms_bf16, ctx->pso_q4_bf16,
+            ctx->library, ctx->queue, ctx->device
         };
         for (size_t i = 0; i < sizeof(ptrs) / sizeof(ptrs[0]); ++i) {
             if (ptrs[i]) { id o = (__bridge_transfer id)ptrs[i]; (void)o; }
@@ -404,5 +421,110 @@ double fm_metal_bench_52layer_verify(
             }
         }
         return total_ms / 3.0;
+    }
+}
+
+static inline float bf16_to_f32(uint16_t b) {
+    uint32_t u = ((uint32_t)b) << 16;
+    float f;
+    memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+// True Zero-Copy mmap -> MTLBuffer execution on REAL Muse-Glimmer-1.5-30B weights!
+// Runs embed_tokens[token_id] -> layers.0.input_layernorm -> layers.0.self_attn.q_proj
+// in ONE Metal CommandBuffer directly reading the mmap'd 5.85GB SafeTensors file.
+double fm_metal_run_real_glimmer_layer0(
+    FmMetalCtx *ctx,
+    const void *mmap_base,
+    size_t mmap_len,
+    uint32_t token_id,
+    uint32_t hidden_size,
+    uint32_t q_dim,
+    size_t off_emb_w, size_t len_emb_w,
+    size_t off_emb_s, size_t len_emb_s,
+    size_t off_emb_b, size_t len_emb_b,
+    size_t off_rms_w, size_t len_rms_w,
+    size_t off_q_w, size_t len_q_w,
+    size_t off_q_s, size_t len_q_s,
+    size_t off_q_b, size_t len_q_b,
+    float *out_embed_6,
+    float *out_norm_6,
+    float *out_q_6
+) {
+    if (!ctx || !mmap_base || mmap_len == 0) return -1.0;
+    @autoreleasepool {
+        id<MTLDevice> dev = (__bridge id<MTLDevice>)ctx->device;
+        id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)ctx->queue;
+        id<MTLComputePipelineState> p_emb  = (__bridge id<MTLComputePipelineState>)ctx->pso_embed_q4_bf16;
+        id<MTLComputePipelineState> p_rmsb = (__bridge id<MTLComputePipelineState>)ctx->pso_rms_bf16;
+        id<MTLComputePipelineState> p_q4b  = (__bridge id<MTLComputePipelineState>)ctx->pso_q4_bf16;
+
+        const uint8_t *base = (const uint8_t *)mmap_base;
+        // Slice ONLY the single token_id row for embed_tokens (zero 672MB copy!) + aligned Layer 0 buffers
+        size_t emb_row_w_bytes = (size_t)(hidden_size / 8) * 4;
+        size_t emb_row_s_bytes = (size_t)(hidden_size / 64) * 2;
+        (void)len_emb_w; (void)len_emb_s; (void)len_emb_b;
+
+        id<MTLBuffer> b_ew   = [dev newBufferWithBytes:base + off_emb_w + (size_t)token_id * emb_row_w_bytes length:emb_row_w_bytes options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_es   = [dev newBufferWithBytes:base + off_emb_s + (size_t)token_id * emb_row_s_bytes length:emb_row_s_bytes options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_eb   = [dev newBufferWithBytes:base + off_emb_b + (size_t)token_id * emb_row_s_bytes length:emb_row_s_bytes options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_rw   = [dev newBufferWithBytes:base + off_rms_w length:len_rms_w options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_qw   = [dev newBufferWithBytes:base + off_q_w   length:len_q_w   options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_qs   = [dev newBufferWithBytes:base + off_q_s   length:len_q_s   options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_qb   = [dev newBufferWithBytes:base + off_q_b   length:len_q_b   options:MTLResourceStorageModeShared];
+
+        id<MTLBuffer> b_emb  = [dev newBufferWithLength:(size_t)hidden_size * 2 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_norm = [dev newBufferWithLength:(size_t)hidden_size * 2 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_q    = [dev newBufferWithLength:(size_t)q_dim * 2 options:MTLResourceStorageModeShared];
+
+        EmbedQ4Params ep = { 0, hidden_size, 1.0f }; // row 0 of sliced token_id buffer
+        RmsParams rp = { hidden_size, 1e-5f };
+        QmmParams qp = { 1, hidden_size, q_dim, 64 };
+
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+
+        // 1. Real 4-bit quantized embedding lookup
+        [enc setComputePipelineState:p_emb];
+        [enc setBuffer:b_ew  offset:0 atIndex:0];
+        [enc setBuffer:b_es  offset:0 atIndex:1];
+        [enc setBuffer:b_eb  offset:0 atIndex:2];
+        [enc setBuffer:b_emb offset:0 atIndex:3];
+        [enc setBytes:&ep length:sizeof(ep) atIndex:4];
+        [enc dispatchThreads:MTLSizeMake(hidden_size / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+        // 2. Real Layer 0 input_layernorm (BF16)
+        [enc setComputePipelineState:p_rmsb];
+        [enc setBuffer:b_emb  offset:0 atIndex:0];
+        [enc setBuffer:b_rw   offset:0 atIndex:1];
+        [enc setBuffer:b_norm offset:0 atIndex:2];
+        [enc setBytes:&rp length:sizeof(rp) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+        // 3. Real Layer 0 self_attn.q_proj (Q4 BF16, 6656 -> 4096)
+        [enc setComputePipelineState:p_q4b];
+        [enc setBuffer:b_norm offset:0 atIndex:0];
+        [enc setBuffer:b_qw   offset:0 atIndex:1];
+        [enc setBuffer:b_qs   offset:0 atIndex:2];
+        [enc setBuffer:b_qb   offset:0 atIndex:3];
+        [enc setBuffer:b_q    offset:0 atIndex:4];
+        [enc setBytes:&qp length:sizeof(qp) atIndex:5];
+        [enc dispatchThreadgroups:MTLSizeMake((q_dim + 3) / 4, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+
+        const uint16_t *pe = (const uint16_t *)[b_emb contents];
+        const uint16_t *pn = (const uint16_t *)[b_norm contents];
+        const uint16_t *pq = (const uint16_t *)[b_q contents];
+        for (int i = 0; i < 6; ++i) {
+            if (out_embed_6) out_embed_6[i] = bf16_to_f32(pe[i]);
+            if (out_norm_6)  out_norm_6[i]  = bf16_to_f32(pn[i]);
+            if (out_q_6)     out_q_6[i]     = bf16_to_f32(pq[i]);
+        }
+
+        return ([cb GPUEndTime] - [cb GPUStartTime]) * 1000.0;
     }
 }

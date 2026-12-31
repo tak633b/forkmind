@@ -523,3 +523,202 @@ kernel void forkmind_photon_pool_f16(
     }
     kv_out[(size_t)gid.y * p.kv_dim + gid.x] = half(sum / float(p.factor));
 }
+
+// ---------------------------------------------------------------------------
+// 10. Real MLX SafeTensors Native BF16 Kernels (Zero conversion from disk!)
+//     Reads U32 packed 4-bit weights + BF16 scales/biases directly via UMA mmap!
+// ---------------------------------------------------------------------------
+struct EmbedQ4Params {
+    uint token_id;
+    uint hidden_size;
+    float embed_scale;
+};
+
+kernel void forkmind_embed_q4_bf16(
+    device const uint32_t* w_q    [[buffer(0)]],  // [vocab, H/8]
+    device const bfloat*   scales [[buffer(1)]],  // [vocab, H/64]
+    device const bfloat*   biases [[buffer(2)]],  // [vocab, H/64]
+    device bfloat*         out    [[buffer(3)]],  // [H]
+    constant EmbedQ4Params& p     [[buffer(4)]],
+    uint                   gid    [[thread_position_in_grid]] // word index 0..(H/8 - 1)
+) {
+    uint h_words = p.hidden_size >> 3;
+    if (gid >= h_words) return;
+    uint h_groups = p.hidden_size >> 6;
+    uint g_idx = gid >> 3; // 8 words = 64 elements per group
+    uint32_t pk = w_q[(size_t)p.token_id * h_words + gid];
+    float sc = float(scales[(size_t)p.token_id * h_groups + g_idx]);
+    float bi = float(biases[(size_t)p.token_id * h_groups + g_idx]);
+    uint out_base = gid << 3;
+    #pragma clang loop unroll(full)
+    for (uint b = 0; b < 8; ++b) {
+        float q = float((pk >> (b * 4)) & 0xFu);
+        out[out_base + b] = bfloat(fma(q, sc, bi) * p.embed_scale);
+    }
+}
+
+kernel void forkmind_rmsnorm_bf16(
+    device const bfloat* x      [[buffer(0)]],
+    device const bfloat* weight [[buffer(1)]],
+    device bfloat*       out    [[buffer(2)]],
+    constant RmsParams&  p      [[buffer(3)]],
+    uint                 row    [[threadgroup_position_in_grid]],
+    uint                 tid    [[thread_index_in_threadgroup]],
+    uint                 tg_sz  [[threads_per_threadgroup]]
+) {
+    device const bfloat* xr = x + (size_t)row * p.hidden_size;
+    device bfloat* orow = out + (size_t)row * p.hidden_size;
+
+    float local_ss = 0.0f;
+    for (uint i = tid; i < p.hidden_size; i += tg_sz) {
+        float v = float(xr[i]);
+        local_ss = fma(v, v, local_ss);
+    }
+
+    threadgroup float tg_buf[32];
+    uint sg_id = tid >> 5;
+    uint lane = tid & 31;
+    float sg_sum = simd_sum(local_ss);
+    if (lane == 0) tg_buf[sg_id] = sg_sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint n_sg = (tg_sz + 31) >> 5;
+    if (sg_id == 0) {
+        float v = (lane < n_sg) ? tg_buf[lane] : 0.0f;
+        float total_ss = simd_sum(v);
+        if (lane == 0) tg_buf[0] = rsqrt(total_ss / float(p.hidden_size) + p.eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float inv_rms = tg_buf[0];
+    for (uint i = tid; i < p.hidden_size; i += tg_sz) {
+        orow[i] = bfloat(float(xr[i]) * inv_rms * float(weight[i]));
+    }
+}
+
+kernel void forkmind_q4_gemv_bf16(
+    device const bfloat*   x      [[buffer(0)]],  // [M, K]
+    device const uint32_t* w_q    [[buffer(1)]],  // [N, K/8]
+    device const bfloat*   scales [[buffer(2)]],  // [N, K/64]
+    device const bfloat*   biases [[buffer(3)]],  // [N, K/64]
+    device bfloat*         y      [[buffer(4)]],  // [M, N]
+    constant QmmParams&    p      [[buffer(5)]],
+    uint                   gid_x  [[threadgroup_position_in_grid]],
+    uint                   sg_id  [[simdgroup_index_in_threadgroup]],
+    uint                   lane   [[thread_index_in_simdgroup]]
+) {
+    uint n = gid_x * 4 + sg_id;
+    if (n >= p.N) return;
+
+    uint M = min(p.M, MAX_VERIFY_M);
+    uint K = p.K;
+    uint k_words = K >> 3;
+    uint k_groups = K >> 6;
+
+    device const uint32_t* w_row = w_q + (size_t)n * k_words;
+    device const bfloat* s_row = scales + (size_t)n * k_groups;
+    device const bfloat* b_row = biases + (size_t)n * k_groups;
+
+    float acc[MAX_VERIFY_M];
+    for (uint m = 0; m < M; ++m) acc[m] = 0.0f;
+
+    for (uint w_idx = lane; w_idx < k_words; w_idx += 32) {
+        uint k_base = w_idx << 3;
+        uint g_idx = k_base >> 6;
+        float sc = float(s_row[g_idx]);
+        float bi = float(b_row[g_idx]);
+        uint32_t pk = w_row[w_idx];
+
+        float w0 = fma(float((pk >>  0) & 0xFu), sc, bi);
+        float w1 = fma(float((pk >>  4) & 0xFu), sc, bi);
+        float w2 = fma(float((pk >>  8) & 0xFu), sc, bi);
+        float w3 = fma(float((pk >> 12) & 0xFu), sc, bi);
+        float w4 = fma(float((pk >> 16) & 0xFu), sc, bi);
+        float w5 = fma(float((pk >> 20) & 0xFu), sc, bi);
+        float w6 = fma(float((pk >> 24) & 0xFu), sc, bi);
+        float w7 = fma(float((pk >> 28) & 0xFu), sc, bi);
+
+        for (uint m = 0; m < M; ++m) {
+            device const bfloat* xm = x + (size_t)m * K + k_base;
+            float dot = 0.0f;
+            dot = fma(float(xm[0]), w0, dot);
+            dot = fma(float(xm[1]), w1, dot);
+            dot = fma(float(xm[2]), w2, dot);
+            dot = fma(float(xm[3]), w3, dot);
+            dot = fma(float(xm[4]), w4, dot);
+            dot = fma(float(xm[5]), w5, dot);
+            dot = fma(float(xm[6]), w6, dot);
+            dot = fma(float(xm[7]), w7, dot);
+            acc[m] += dot;
+        }
+    }
+
+    for (uint m = 0; m < M; ++m) {
+        float sum = simd_sum(acc[m]);
+        if (lane == 0) y[(size_t)m * p.N + n] = bfloat(sum);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 11. GQA Single-Step Attention (BF16, online softmax, 32 Q heads / 2 KV heads)
+// ---------------------------------------------------------------------------
+struct GqaParams {
+    uint num_q_heads;
+    uint num_kv_heads;
+    uint head_dim;
+    uint seq_len;
+    float scale;
+};
+
+kernel void forkmind_gqa_attn_bf16(
+    device const bfloat* q       [[buffer(0)]],  // [num_q_heads, head_dim]
+    device const bfloat* k_cache [[buffer(1)]],  // [seq_len, num_kv_heads, head_dim]
+    device const bfloat* v_cache [[buffer(2)]],  // [seq_len, num_kv_heads, head_dim]
+    device bfloat*       out     [[buffer(3)]],  // [num_q_heads, head_dim]
+    constant GqaParams&  p       [[buffer(4)]],
+    uint                 q_head  [[threadgroup_position_in_grid]],
+    uint                 lane    [[thread_index_in_simdgroup]]
+) {
+    if (q_head >= p.num_q_heads) return;
+    uint kv_head = q_head / (p.num_q_heads / p.num_kv_heads);
+    device const bfloat* qr = q + (size_t)q_head * p.head_dim;
+    device bfloat* orow = out + (size_t)q_head * p.head_dim;
+
+    // Each of 32 lanes owns head_dim/32 elements (4 elements for head_dim=128)
+    float q_reg[4];
+    float o_reg[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    uint elems = min(4u, (p.head_dim + 31) >> 5);
+    for (uint e = 0; e < elems; ++e) {
+        uint d = lane + e * 32;
+        q_reg[e] = (d < p.head_dim) ? float(qr[d]) : 0.0f;
+    }
+
+    float max_s = -INFINITY;
+    float sum_exp = 0.0f;
+
+    for (uint t = 0; t < p.seq_len; ++t) {
+        size_t kv_off = ((size_t)t * p.num_kv_heads + kv_head) * p.head_dim;
+        float dot = 0.0f;
+        for (uint e = 0; e < elems; ++e) {
+            uint d = lane + e * 32;
+            if (d < p.head_dim) dot = fma(q_reg[e], float(k_cache[kv_off + d]), dot);
+        }
+        float score = simd_sum(dot) * p.scale;
+        float new_max = max(max_s, score);
+        float alpha = exp(max_s - new_max);
+        float w = exp(score - new_max);
+        sum_exp = sum_exp * alpha + w;
+        for (uint e = 0; e < elems; ++e) {
+            uint d = lane + e * 32;
+            float vv = (d < p.head_dim) ? float(v_cache[kv_off + d]) : 0.0f;
+            o_reg[e] = o_reg[e] * alpha + w * vv;
+        }
+        max_s = new_max;
+    }
+
+    float inv_sum = (sum_exp > 0.0f) ? (1.0f / sum_exp) : 0.0f;
+    for (uint e = 0; e < elems; ++e) {
+        uint d = lane + e * 32;
+        if (d < p.head_dim) orow[d] = bfloat(o_reg[e] * inv_sum);
+    }
+}

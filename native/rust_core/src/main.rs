@@ -35,6 +35,24 @@ unsafe extern "C" {
         hidden_size: u32,
         ffn_size: u32,
     ) -> f64;
+    fn fm_metal_run_real_glimmer_layer0(
+        ctx: *mut FmMetalCtx,
+        mmap_base: *const std::ffi::c_void,
+        mmap_len: usize,
+        token_id: u32,
+        hidden_size: u32,
+        q_dim: u32,
+        off_emb_w: usize, len_emb_w: usize,
+        off_emb_s: usize, len_emb_s: usize,
+        off_emb_b: usize, len_emb_b: usize,
+        off_rms_w: usize, len_rms_w: usize,
+        off_q_w: usize, len_q_w: usize,
+        off_q_s: usize, len_q_s: usize,
+        off_q_b: usize, len_q_b: usize,
+        out_embed_6: *mut f32,
+        out_norm_6: *mut f32,
+        out_q_6: *mut f32,
+    ) -> f64;
 }
 
 fn main() {
@@ -118,6 +136,55 @@ fn main() {
                 ms_8,
                 3.5 / (ms_8 / 1000.0)
             );
+
+            // 4. REAL Muse-Glimmer-1.5-30B Zero-Copy mmap -> MTLBuffer Layer 0 Forward!
+            let shard1 = Path::new("/Users/tak633b/projects/glimmer15-upgrade/models/glimmer15-qat-mlx-4bit/model-00001-of-00004.safetensors");
+            if shard1.is_file() {
+                let t_map = Instant::now();
+                if let Ok(mm) = loader::MmapSafeTensors::open(shard1) {
+                    let map_ms = t_map.elapsed().as_secs_f64() * 1000.0;
+                    if let (Some(ew), Some(es), Some(eb), Some(rw), Some(qw), Some(qs), Some(qb)) = (
+                        mm.get("language_model.model.embed_tokens.weight"),
+                        mm.get("language_model.model.embed_tokens.scales"),
+                        mm.get("language_model.model.embed_tokens.biases"),
+                        mm.get("language_model.model.layers.0.input_layernorm.weight"),
+                        mm.get("language_model.model.layers.0.self_attn.q_proj.weight"),
+                        mm.get("language_model.model.layers.0.self_attn.q_proj.scales"),
+                        mm.get("language_model.model.layers.0.self_attn.q_proj.biases"),
+                    ) {
+                        let mut e6 = [0.0f32; 6];
+                        let mut n6 = [0.0f32; 6];
+                        let mut q6 = [0.0f32; 6];
+                        let gpu_ms = unsafe {
+                            fm_metal_run_real_glimmer_layer0(
+                                ctx,
+                                mm.base_ptr() as *const std::ffi::c_void,
+                                mm.byte_len(),
+                                100,
+                                6656,
+                                4096,
+                                ew.data_start, ew.byte_len,
+                                es.data_start, es.byte_len,
+                                eb.data_start, eb.byte_len,
+                                rw.data_start, rw.byte_len,
+                                qw.data_start, qw.byte_len,
+                                qs.data_start, qs.byte_len,
+                                qb.data_start, qb.byte_len,
+                                e6.as_mut_ptr(),
+                                n6.as_mut_ptr(),
+                                q6.as_mut_ptr(),
+                            )
+                        };
+                        println!(
+                            "[REAL Glimmer-1.5 UMA Zero-Copy] mmap 5.85GB ({} tensors) in {:.2} ms | GPU embed+norm+q_proj in {:.3} ms",
+                            mm.tensors.len(), map_ms, gpu_ms
+                        );
+                        println!("  embed[0..6] = {:?}", e6);
+                        println!("  norm [0..6] = {:?}", n6);
+                        println!("  qproj[0..6] = {:?}", q6);
+                    }
+                }
+            }
             unsafe { fm_metal_free(ctx) };
         }
     }

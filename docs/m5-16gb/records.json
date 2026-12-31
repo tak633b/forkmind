@@ -1,0 +1,3954 @@
+[
+ {
+  "name": "lite16",
+  "n": 20,
+  "score": 4,
+  "passed": [
+   "13",
+   "19",
+   "129",
+   "368"
+  ],
+  "avg": 46.5,
+  "max": 71.33,
+  "s1": 23.0,
+  "s1max": 36.986,
+  "s2": 23.4,
+  "s2max": 34.245,
+  "dropped": 0,
+  "both": 0,
+  "selfjudge": [],
+  "empty": [],
+  "tps": 19.3,
+  "jtps": null,
+  "out_tok": null,
+  "think": 0,
+  "nsolve": 0,
+  "err": [],
+  "fp_peak": [
+   6039,
+   967,
+   937
+  ],
+  "mem_gib": 13.0,
+  "swap_max": 2411,
+  "swap_end": 508,
+  "swapout_gib": 57.8,
+  "n2tps": 57.5,
+  "id": "0",
+  "weights_added_gib": 5.29,
+  "questions": [
+   {
+    "task": "13",
+    "ok": true,
+    "sec": 54.36,
+    "branches": 2,
+    "stage1": 27.082,
+    "stage2": 27.158,
+    "judge": "custom",
+    "err": "",
+    "note": "graded separately with network allowed"
+   },
+   {
+    "task": "15",
+    "ok": false,
+    "sec": 46.87,
+    "branches": 2,
+    "stage1": 22.623,
+    "stage2": 24.113,
+    "judge": "custom",
+    "err": "FAILED (failures=1)"
+   },
+   {
+    "task": "17",
+    "ok": false,
+    "sec": 38.47,
+    "branches": 2,
+    "stage1": 18.796,
+    "stage2": 19.63,
+    "judge": "custom",
+    "err": "FAILED (failures=3)"
+   },
+   {
+    "task": "19",
+    "ok": true,
+    "sec": 34.39,
+    "branches": 2,
+    "stage1": 16.29,
+    "stage2": 18.049,
+    "judge": "custom",
+    "err": ""
+   },
+   {
+    "task": "120",
+    "ok": false,
+    "sec": 32.13,
+    "branches": 2,
+    "stage1": 17.151,
+    "stage2": 14.901,
+    "judge": "custom",
+    "err": "FAILED (failures=2)"
+   },
+   {
+    "task": "123",
+    "ok": false,
+    "sec": 38.98,
+    "branches": 2,
+    "stage1": 19.354,
+    "stage2": 19.552,
+    "judge": "custom",
+    "err": "FAILED (errors=3)"
+   },
+   {
+    "task": "129",
+    "ok": true,
+    "sec": 53.75,
+    "branches": 2,
+    "stage1": 31.149,
+    "stage2": 22.52,
+    "judge": "custom",
+    "err": ""
+   },
+   {
+    "task": "147",
+    "ok": false,
+    "sec": 42.13,
+    "branches": 2,
+    "stage1": 18.075,
+    "stage2": 23.979,
+    "judge": "custom",
+    "err": "FAILED (failures=2)"
+   },
+   {
+    "task": "161",
+    "ok": false,
+    "sec": 45.81,
+    "branches": 2,
+    "stage1": 24.092,
+    "stage2": 21.634,
+    "judge": "custom",
+    "err": "FAILED (failures=1)"
+   },
+   {
+    "task": "211",
+    "ok": false,
+    "sec": 43.93,
+    "branches": 2,
+    "stage1": 20.639,
+    "stage2": 23.249,
+    "judge": "custom",
+    "err": "FAILED (errors=5)"
+   },
+   {
+    "task": "273",
+    "ok": false,
+    "sec": 60.55,
+    "branches": 2,
+    "stage1": 33.766,
+    "stage2": 26.704,
+    "judge": "custom",
+    "err": "TimeoutError"
+   },
+   {
+    "task": "274",
+    "ok": false,
+    "sec": 71.33,
+    "branches": 2,
+    "stage1": 36.986,
+    "stage2": 34.245,
+    "judge": "custom",
+    "err": "TimeoutError"
+   },
+   {
+    "task": "287",
+    "ok": false,
+    "sec": 47.45,
+    "branches": 2,
+    "stage1": 18.241,
+    "stage2": 29.131,
+    "judge": "custom",
+    "err": "FAILED (failures=3)"
+   },
+   {
+    "task": "308",
+    "ok": false,
+    "sec": 45.91,
+    "branches": 2,
+    "stage1": 24.288,
+    "stage2": 21.553,
+    "judge": "custom",
+    "err": "FAILED (failures=2)"
+   },
+   {
+    "task": "310",
+    "ok": false,
+    "sec": 59.35,
+    "branches": 2,
+    "stage1": 28.22,
+    "stage2": 31.038,
+    "judge": "custom",
+    "err": "FAILED (failures=1)"
+   },
+   {
+    "task": "313",
+    "ok": false,
+    "sec": 51.83,
+    "branches": 2,
+    "stage1": 28.729,
+    "stage2": 23.02,
+    "judge": "custom",
+    "err": "FAILED (failures=3)"
+   },
+   {
+    "task": "324",
+    "ok": false,
+    "sec": 40.38,
+    "branches": 2,
+    "stage1": 13.786,
+    "stage2": 26.517,
+    "judge": "custom",
+    "err": "FAILED (failures=4)"
+   },
+   {
+    "task": "326",
+    "ok": false,
+    "sec": 42.33,
+    "branches": 2,
+    "stage1": 22.105,
+    "stage2": 20.157,
+    "judge": "custom",
+    "err": "FAILED (failures=3)"
+   },
+   {
+    "task": "346",
+    "ok": false,
+    "sec": 38.42,
+    "branches": 2,
+    "stage1": 16.982,
+    "stage2": 21.366,
+    "judge": "custom",
+    "err": "FAILED (errors=1)"
+   },
+   {
+    "task": "368",
+    "ok": true,
+    "sec": 41.89,
+    "branches": 2,
+    "stage1": 21.718,
+    "stage2": 20.085,
+    "judge": "custom",
+    "err": ""
+   }
+  ]
+ },
+ {
+  "name": "c01_n2",
+  "n": 20,
+  "score": 2,
+  "passed": [
+   "19",
+   "129"
+  ],
+  "avg": 69.0,
+  "max": 134.58,
+  "s1": 52.1,
+  "s1max": 90.032,
+  "s2": 16.9,
+  "s2max": 44.545,
+  "dropped": 2,
+  "both": 0,
+  "selfjudge": [],
+  "empty": [],
+  "tps": 59.3,
+  "jtps": null,
+  "out_tok": 1401,
+  "think": 40,
+  "nsolve": 40,
+  "err": [
+   "client gone"
+  ],
+  "fp_peak": [
+   6048,
+   983
+  ],
+  "mem_gib": 6.9,
+  "swap_max": 0,
+  "swap_end": -1466,
+  "swapout_gib": 0.1,
+  "n2tps": 60.5,
+  "id": "1",
+  "weights_added_gib": 0,
+  "questions": [
+   {
+    "task": "13",
+    "ok": false,
+    "sec": 81.63,
+    "branches": 2,
+    "stage1": 61.506,
+    "stage2": 20.111,
+    "judge": "custom",
+    "err": "FAILED (failures=2)"
+   },
+   {
+    "task": "15",
+    "ok": false,
+    "sec": 81.76,
+    "branches": 2,
+    "stage1": 65.364,
+    "stage2": 16.397,
+    "judge": "custom",
+    "err": "FAILED (failures=1)"
+   },
+   {
+    "task": "17",
+    "ok": false,
+    "sec": 69.53,
+    "branches": 2,
+    "stage1": 53.951,
+    "stage2": 15.574,
+    "judge": "custom",
+    "err": "FAILED (failures=3)"
+   },
+   {
+    "task": "19",
+    "ok": true,
+    "sec": 58.74,
+    "branches": 2,
+    "stage1": 45.638,
+    "stage2": 13.101,
+    "judge": "custom",
+    "err": ""
+   },
+   {
+    "task": "120",
+    "ok": false,
+    "sec": 50.51,
+    "branches": 2,
+    "stage1": 38.818,
+    "stage2": 11.689,
+    "judge": "custom",
+    "err": "FAILED (failures=2)"
+   },
+   {
+    "task": "123",
+    "ok": false,
+    "sec": 92.96,
+    "branches": 1,
+    "stage1": 70.591,
+    "stage2": 22.372,
+    "judge": "custom",
+    "err": "FAILED (failures=1)"
+   },
+   {
+    "task": "129",
+    "ok": true,
+    "sec": 105.26,
+    "branches": 2,
+    "stage1": 86.173,
+    "stage2": 19.085,
+    "judge": "custom",
+    "err": ""
+   },
+   {
+    "task": "147",
+    "ok": false,
+    "sec": 22.12,
+    "branches": 2,
+    "stage1": 15.828,
+    "stage2": 6.289,
+    "judge": "custom",
+    "err": "SyntaxError: invalid character '’' (U+2019)"
+   },
+   {
+    "task": "161",
+    "ok": false,
+    "sec": 84.47,
+    "branches": 2,
+    "stage1": 67.816,
+    "stage2": 16.65,
+    "judge": "custom",
+    "err": "FAILED (failures=1)"
+   },
+   {
+    "task": "211",
+    "ok": false,
+    "sec": 56.5,
+    "branches": 2,
+    "stage1": 39.955,
+    "stage2": 16.542,
+    "judge": "custom",
+    "err": "FAILED (errors=5)"
+   },
+   {
+    "task": "273",
+    "ok": false,
+    "sec": 96.52,
+    "branches": 2,
+    "stage1": 77.643,
+    "stage2": 18.875,
+    "judge": "custom",
+    "err": "FAILED (errors=4)"
+   },
+   {
+    "task": "274",
+    "ok": false,
+    "sec": 81.99,
+    "branches": 2,
+    "stage1": 59.481,
+    "stage2": 22.503,
+    "judge": "custom",
+    "err": "FAILED (errors=6)"
+   },
+   {
+    "task": "287",
+    "ok": false,
+    "sec": 46.65,
+    "branches": 2,
+    "stage1": 32.859,
+    "stage2": 13.784,
+    "judge": "custom",
+    "err": "FAILED (failures=5)"
+   },
+   {
+    "task": "308",
+    "ok": false,
+    "sec": 73.84,
+    "branches": 2,
+    "stage1": 60.823,
+    "stage2": 13.013,
+    "judge": "custom",
+    "err": "FAILED (failures=5)"
+   },
+   {
+    "task": "310",
+    "ok": false,
+    "sec": 67.68,
+    "branches": 2,
+    "stage1": 44.669,
+    "stage2": 23.009,
+    "judge": "custom",
+    "err": "FAILED (failures=1)"
+   },
+   {
+    "task": "313",
+    "ok": false,
+    "sec": 134.58,
+    "branches": 1,
+    "stage1": 90.032,
+    "stage2": 44.545,
+    "judge": "custom",
+    "err": "FAILED (errors=5)"
+   },
+   {
+    "task": "324",
+    "ok": false,
+    "sec": 47.74,
+    "branches": 2,
+    "stage1": 36.967,
+    "stage2": 10.769,
+    "judge": "custom",
+    "err": "FAILED (failures=4)"
+   },
+   {
+    "task": "326",
+    "ok": false,
+    "sec": 59.49,
+    "branches": 2,
+    "stage1": 44.972,
+    "stage2": 14.517,
+    "judge": "custom",
+    "err": "FAILED (failures=3)"
+   },
+   {
+    "task": "346",
+    "ok": false,
+    "sec": 35.71,
+    "branches": 2,
+    "stage1": 22.719,
+    "stage2": 12.987,
+    "judge": "custom",
+    "err": "FAILED (errors=1)"
+   },
+   {
+    "task": "368",
+    "ok": false,
+    "sec": 32.91,
+    "branches": 2,
+    "stage1": 25.932,
+    "stage2": 6.972,
+    "judge": "custom",
+    "err": "FAILED (errors=1)"
+   }
+  ]
+ },
+ {
+  "name": "c09_gemma4e4b",
+  "n": 20,
+  "score": 3,
+  "passed": [
+   "19",
+   "161",
+   "368"
+  ],
+  "avg": 53.2,
+  "max": 63.03,
+  "s1": 31.8,
+  "s1max": 41.456,
+  "s2": 21.3,
+  "s2max": 28.979,
+  "dropped": 0,
+  "both": 0,
+  "selfjudge": [],
+  "empty": [],
+  "tps": 37.5,
+  "jtps": null,
+  "out_tok": 1024.0,
+  "think": 0,
+  "nsolve": 40,
+  "err": [],
+  "fp_peak": [
+   6046,
+   4961,
+   993
+  ],
+  "mem_gib": 11.6,
+  "swap_max": 1190,
+  "swap_end": 84,
+  "swapout_gib": 57.9,
+  "n2tps": 61.0,
+  "id": "9",
+  "weights_added_gib": 0,
+  "questions": [
+   {
+    "task": "13",
+    "ok": false,
+    "sec": 58.11,
+    "branches": 2,
+    "stage1": 28.992,
+    "stage2": 28.979,
+    "judge": "custom",
+    "err": "FAILED (failures=1)"
+   },
+   {
+    "task": "15",
+    "ok": false,
+    "sec": 55.18,
+    "branches": 2,
+    "stage1": 30.424,
+    "stage2": 24.68,
+    "judge": "custom",
+    "err": "FAILED (failures=1)"
+   },
+   {
+    "task": "17",
+    "ok": false,
+    "sec": 51.13,
+    "branches": 2,
+    "stage1": 30.155,
+    "stage2": 20.9,
+    "judge": "custom",
+    "err": "FAILED (failures=3)"
+   },
+   {
+    "task": "19",
+    "ok": true,
+    "sec": 45.43,
+    "branches": 2,
+    "stage1": 28.947,
+    "stage2": 16.422,
+    "judge": "custom",
+    "err": ""
+   },
+   {
+    "task": "120",
+    "ok": false,
+    "sec": 53.37,
+    "branches": 2,
+    "stage1": 30.534,
+    "stage2": 22.752,
+    "judge": "custom",
+    "err": "FAILED (failures=2)"
+   },
+   {
+    "task": "123",
+    "ok": false,
+    "sec": 60.54,
+    "branches": 2,
+    "stage1": 41.456,
+    "stage2": 18.995,
+    "judge": "custom",
+    "err": "FAILED (failures=1)"
+   },
+   {
+    "task": "129",
+    "ok": false,
+    "sec": 57.54,
+    "branches": 2,
+    "stage1": 29.864,
+    "stage2": 27.591,
+    "judge": "custom",
+    "err": "FAILED (errors=2)"
+   },
+   {
+    "task": "147",
+    "ok": false,
+    "sec": 46.86,
+    "branches": 2,
+    "stage1": 25.74,
+    "stage2": 21.044,
+    "judge": "custom",
+    "err": "FAILED (failures=1)"
+   },
+   {
+    "task": "161",
+    "ok": true,
+    "sec": 54.11,
+    "branches": 2,
+    "stage1": 30.992,
+    "stage2": 23.015,
+    "judge": "custom",
+    "err": ""
+   },
+   {
+    "task": "211",
+    "ok": false,
+    "sec": 53.67,
+    "branches": 2,
+    "stage1": 33.226,
+    "stage2": 20.366,
+    "judge": "custom",
+    "err": "FAILED (failures=5)"
+   },
+   {
+    "task": "273",
+    "ok": false,
+    "sec": 60.39,
+    "branches": 2,
+    "stage1": 37.289,
+    "stage2": 23.032,
+    "judge": "custom",
+    "err": "FAILED (failures=1, errors=3)"
+   },
+   {
+    "task": "274",
+    "ok": false,
+    "sec": 63.03,
+    "branches": 2,
+    "stage1": 35.822,
+    "stage2": 27.121,
+    "judge": "custom",
+    "err": "FAILED (errors=6)"
+   },
+   {
+    "task": "287",
+    "ok": false,
+    "sec": 45.1,
+    "branches": 2,
+    "stage1": 26.149,
+    "stage2": 18.887,
+    "judge": "custom",
+    "err": "FAILED (failures=5)"
+   },
+   {
+    "task": "308",
+    "ok": false,
+    "sec": 48.94,
+    "branches": 2,
+    "stage1": 29.045,
+    "stage2": 19.826,
+    "judge": "custom",
+    "err": "FAILED (failures=1)"
+   },
+   {
+    "task": "310",
+    "ok": false,
+    "sec": 37.59,
+    "branches": 2,
+    "stage1": 20.977,
+    "stage2": 16.321,
+    "judge": "custom",
+    "err": "FAILED (failures=2)"
+   },
+   {
+    "task": "313",
+    "ok": false,
+    "sec": 51.11,
+    "branches": 2,
+    "stage1": 30.294,
+    "stage2": 20.745,
+    "judge": "custom",
+    "err": "FAILED (errors=5)"
+   },
+   {
+    "task": "324",
+    "ok": false,
+    "sec": 48.78,
+    "branches": 2,
+    "stage1": 29.539,
+    "stage2": 19.166,
+    "judge": "custom",
+    "err": "FAILED (failures=4)"
+   },
+   {
+    "task": "326",
+    "ok": false,
+    "sec": 54.16,
+    "branches": 2,
+    "stage1": 36.368,
+    "stage2": 17.708,
+    "judge": "custom",
+    "err": "FAILED (failures=3)"
+   },
+   {
+    "task": "346",
+    "ok": false,
+    "sec": 59.44,
+    "branches": 2,
+    "stage1": 40.296,
+    "stage2": 19.043,
+    "judge": "custom",
+    "err": "FAILED (errors=1)"
+   },
+   {
+    "task": "368",
+    "ok": true,
+    "sec": 59.75,
+    "branches": 2,
+    "stage1": 39.528,
+    "stage2": 20.16,
+    "judge": "custom",
+    "err": ""
+   }
+  ]
+ },
+ {
+  "name": "c02_smolswarm_mlx",
+  "n": 20,
+  "score": 5,
+  "passed": [
+   "13",
+   "19",
+   "123",
+   "129",
+   "368"
+  ],
+  "avg": 85.4,
+  "max": 126.34,
+  "s1": 56.4,
+  "s1max": 88.241,
+  "s2": 28.9,
+  "s2max": 38.037,
+  "dropped": 0,
+  "both": 0,
+  "selfjudge": [],
+  "empty": [],
+  "tps": null,
+  "jtps": null,
+  "out_tok": null,
+  "think": 0,
+  "nsolve": 0,
+  "err": [],
+  "fp_peak": [
+   5904,
+   8006
+  ],
+  "mem_gib": 13.6,
+  "swap_max": 3210,
+  "swap_end": 1867,
+  "swapout_gib": 162.4,
+  "n2tps": 64.4,
+  "id": "2",
+  "weights_added_gib": 0,
+  "questions": [
+   {
+    "task": "13",
+    "ok": true,
+    "sec": 100.43,
+    "branches": 2,
+    "stage1": 71.06,
+    "stage2": 29.283,
+    "judge": "custom",
+    "err": ""
+   },
+   {
+    "task": "15",
+    "ok": false,
+    "sec": 88.97,
+    "branches": 2,
+    "stage1": 59.172,
+    "stage2": 29.744,
+    "judge": "custom",
+    "err": "FAILED (failures=1)"
+   },
+   {
+    "task": "17",
+    "ok": false,
+    "sec": 64.2,
+    "branches": 2,
+    "stage1": 40.091,
+    "stage2": 24.052,
+    "judge": "custom",
+    "err": "FAILED (failures=3)"
+   },
+   {
+    "task": "19",
+    "ok": true,
+    "sec": 72.25,
+    "branches": 2,
+    "stage1": 45.179,
+    "stage2": 27.022,
+    "judge": "custom",
+    "err": ""
+   },
+   {
+    "task": "120",
+    "ok": false,
+    "sec": 106.5,
+    "branches": 2,
+    "stage1": 80.878,
+    "stage2": 25.578,
+    "judge": "custom",
+    "err": "FAILED (failures=2)"
+   },
+   {
+    "task": "123",
+    "ok": true,
+    "sec": 83.7,
+    "branches": 2,
+    "stage1": 54.168,
+    "stage2": 29.484,
+    "judge": "custom",
+    "err": ""
+   },
+   {
+    "task": "129",
+    "ok": true,
+    "sec": 97.8,
+    "branches": 2,
+    "stage1": 66.279,
+    "stage2": 31.472,
+    "judge": "custom",
+    "err": ""
+   },
+   {
+    "task": "147",
+    "ok": false,
+    "sec": 69.46,
+    "branches": 2,
+    "stage1": 43.014,
+    "stage2": 26.393,
+    "judge": "custom",
+    "err": "FAILED (failures=1)"
+   },
+   {
+    "task": "161",
+    "ok": false,
+    "sec": 93.81,
+    "branches": 2,
+    "stage1": 59.699,
+    "stage2": 34.065,
+    "judge": "custom",
+    "err": "FAILED (failures=1)"
+   },
+   {
+    "task": "211",
+    "ok": false,
+    "sec": 75.23,
+    "branches": 2,
+    "stage1": 49.25,
+    "stage2": 25.93,
+    "judge": "custom",
+    "err": "FAILED (errors=5)"
+   },
+   {
+    "task": "273",
+    "ok": false,
+    "sec": 103.98,
+    "branches": 2,
+    "stage1": 70.483,
+    "stage2": 33.425,
+    "judge": "custom",
+    "err": "FAILED (failures=1, errors=3)"
+   },
+   {
+    "task": "274",
+    "ok": false,
+    "sec": 126.34,
+    "branches": 2,
+    "stage1": 88.241,
+    "stage2": 38.037,
+    "judge": "custom",
+    "err": "FAILED (errors=6)"
+   },
+   {
+    "task": "287",
+    "ok": false,
+    "sec": 68.6,
+    "branches": 2,
+    "stage1": 41.561,
+    "stage2": 26.985,
+    "judge": "custom",
+    "err": "FAILED (failures=5)"
+   },
+   {
+    "task": "308",
+    "ok": false,
+    "sec": 68.2,
+    "branches": 2,
+    "stage1": 42.077,
+    "stage2": 26.079,
+    "judge": "custom",
+    "err": "FAILED (errors=6)"
+   },
+   {
+    "task": "310",
+    "ok": false,
+    "sec": 89.47,
+    "branches": 2,
+    "stage1": 59.507,
+    "stage2": 29.905,
+    "judge": "custom",
+    "err": "FAILED (failures=1)"
+   },
+   {
+    "task": "313",
+    "ok": false,
+    "sec": 89.77,
+    "branches": 2,
+    "stage1": 61.161,
+    "stage2": 28.533,
+    "judge": "custom",
+    "err": "FAILED (errors=5)"
+   },
+   {
+    "task": "324",
+    "ok": false,
+    "sec": 66.85,
+    "branches": 2,
+    "stage1": 38.543,
+    "stage2": 28.242,
+    "judge": "custom",
+    "err": "FAILED (failures=4)"
+   },
+   {
+    "task": "326",
+    "ok": false,
+    "sec": 91.93,
+    "branches": 2,
+    "stage1": 57.049,
+    "stage2": 34.806,
+    "judge": "custom",
+    "err": "FAILED (failures=4)"
+   },
+   {
+    "task": "346",
+    "ok": false,
+    "sec": 77.27,
+    "branches": 2,
+    "stage1": 49.4,
+    "stage2": 27.806,
+    "judge": "custom",
+    "err": "FAILED (errors=1)"
+   },
+   {
+    "task": "368",
+    "ok": true,
+    "sec": 72.8,
+    "branches": 2,
+    "stage1": 51.652,
+    "stage2": 21.095,
+    "judge": "custom",
+    "err": ""
+   }
+  ]
+ },
+ {
+  "name": "c04_qwen35_4b",
+  "n": 20,
+  "score": 4,
+  "passed": [
+   "13",
+   "19",
+   "123",
+   "129"
+  ],
+  "avg": 73.2,
+  "max": 115.11,
+  "s1": 51.5,
+  "s1max": 90.057,
+  "s2": 20.8,
+  "s2max": 29.787,
+  "dropped": 7,
+  "both": 1,
+  "selfjudge": [],
+  "empty": [
+   "324"
+  ],
+  "tps": 32.7,
+  "jtps": null,
+  "out_tok": 1162,
+  "think": 40,
+  "nsolve": 40,
+  "err": [
+   "client gone"
+  ],
+  "fp_peak": [
+   6038,
+   964,
+   875
+  ],
+  "mem_gib": 10.2,
+  "swap_max": 2293,
+  "swap_end": 1123,
+  "swapout_gib": 15.3,
+  "n2tps": 55.9,
+  "id": "4",
+  "weights_added_gib": 2.55,
+  "questions": [
+   {
+    "task": "13",
+    "ok": true,
+    "sec": 58.66,
+    "branches": 2,
+    "stage1": 38.888,
+    "stage2": 19.75,
+    "judge": "custom",
+    "err": ""
+   },
+   {
+    "task": "15",
+    "ok": false,
+    "sec": 55.49,
+    "branches": 2,
+    "stage1": 34.122,
+    "stage2": 21.361,
+    "judge": "custom",
+    "err": "FAILED (failures=1)"
+   },
+   {
+    "task": "17",
+    "ok": false,
+    "sec": 49.58,
+    "branches": 2,
+    "stage1": 31.95,
+    "stage2": 17.618,
+    "judge": "custom",
+    "err": "FAILED (failures=3)"
+   },
+   {
+    "task": "19",
+    "ok": true,
+    "sec": 91.47,
+    "branches": 1,
+    "stage1": 70.06,
+    "stage2": 21.378,
+    "judge": "custom",
+    "err": ""
+   },
+   {
+    "task": "120",
+    "ok": false,
+    "sec": 66.45,
+    "branches": 2,
+    "stage1": 48.664,
+    "stage2": 17.753,
+    "judge": "custom",
+    "err": "FAILED (failures=2)"
+   },
+   {
+    "task": "123",
+    "ok": true,
+    "sec": 88.22,
+    "branches": 1,
+    "stage1": 70.712,
+    "stage2": 17.484,
+    "judge": "custom",
+    "err": ""
+   },
+   {
+    "task": "129",
+    "ok": true,
+    "sec": 97.31,
+    "branches": 1,
+    "stage1": 70.89,
+    "stage2": 26.396,
+    "judge": "custom",
+    "err": ""
+   },
+   {
+    "task": "147",
+    "ok": false,
+    "sec": 56.38,
+    "branches": 2,
+    "stage1": 38.045,
+    "stage2": 18.326,
+    "judge": "custom",
+    "err": "FAILED (failures=2)"
+   },
+   {
+    "task": "161",
+    "ok": false,
+    "sec": 98.45,
+    "branches": 2,
+    "stage1": 74.522,
+    "stage2": 23.897,
+    "judge": "custom",
+    "err": "FAILED (failures=1)"
+   },
+   {
+    "task": "211",
+    "ok": false,
+    "sec": 47.8,
+    "branches": 2,
+    "stage1": 30.014,
+    "stage2": 17.782,
+    "judge": "custom",
+    "err": "FAILED (errors=5)"
+   },
+   {
+    "task": "273",
+    "ok": false,
+    "sec": 79.48,
+    "branches": 2,
+    "stage1": 55.891,
+    "stage2": 23.557,
+    "judge": "custom",
+    "err": "FAILED (failures=1, errors=3)"
+   },
+   {
+    "task": "274",
+    "ok": false,
+    "sec": 87.84,
+    "branches": 2,
+    "stage1": 58.026,
+    "stage2": 29.787,
+    "judge": "custom",
+    "err": "FAILED (errors=6)"
+   },
+   {
+    "task": "287",
+    "ok": false,
+    "sec": 50.89,
+    "branches": 2,
+    "stage1": 34.406,
+    "stage2": 16.472,
+    "judge": "custom",
+    "err": "FAILED (failures=5)"
+   },
+   {
+    "task": "308",
+    "ok": false,
+    "sec": 70.06,
+    "branches": 2,
+    "stage1": 52.294,
+    "stage2": 17.743,
+    "judge": "custom",
+    "err": "FAILED (failures=6)"
+   },
+   {
+    "task": "310",
+    "ok": false,
+    "sec": 115.11,
+    "branches": 1,
+    "stage1": 90.057,
+    "stage2": 25.017,
+    "judge": "custom",
+    "err": "FAILED (failures=2, errors=1)"
+   },
+   {
+    "task": "313",
+    "ok": false,
+    "sec": 58.82,
+    "branches": 2,
+    "stage1": 41.402,
+    "stage2": 17.41,
+    "judge": "custom",
+    "err": "FAILED (errors=5)"
+   },
+   {
+    "task": "324",
+    "ok": false,
+    "sec": 90.02,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "326",
+    "ok": false,
+    "sec": 60.08,
+    "branches": 2,
+    "stage1": 40.235,
+    "stage2": 19.826,
+    "judge": "custom",
+    "err": "FAILED (failures=3)"
+   },
+   {
+    "task": "346",
+    "ok": false,
+    "sec": 93.74,
+    "branches": 1,
+    "stage1": 70.039,
+    "stage2": 23.688,
+    "judge": "custom",
+    "err": "FAILED (errors=5)"
+   },
+   {
+    "task": "368",
+    "ok": false,
+    "sec": 48.6,
+    "branches": 2,
+    "stage1": 28.636,
+    "stage2": 19.946,
+    "judge": "custom",
+    "err": "FAILED (errors=1)"
+   }
+  ]
+ },
+ {
+  "name": "c05_bonsai27b_q2",
+  "n": 20,
+  "score": 0,
+  "passed": [],
+  "avg": 90.0,
+  "max": 90.07,
+  "s1": 0,
+  "s1max": 0,
+  "s2": 0,
+  "s2max": 0,
+  "dropped": 40,
+  "both": 20,
+  "selfjudge": [],
+  "empty": [
+   "13",
+   "15",
+   "17",
+   "19",
+   "120",
+   "123",
+   "129",
+   "147",
+   "161",
+   "211",
+   "273",
+   "274",
+   "287",
+   "308",
+   "310",
+   "313",
+   "324",
+   "326",
+   "346",
+   "368"
+  ],
+  "tps": 9.1,
+  "jtps": null,
+  "out_tok": null,
+  "think": 40,
+  "nsolve": 40,
+  "err": [
+   "client gone"
+  ],
+  "fp_peak": [
+   2168,
+   874
+  ],
+  "mem_gib": 10.1,
+  "swap_max": 649,
+  "swap_end": 409,
+  "swapout_gib": 2.5,
+  "id": "5",
+  "weights_added_gib": 7.15,
+  "questions": [
+   {
+    "task": "13",
+    "ok": false,
+    "sec": 90.04,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "15",
+    "ok": false,
+    "sec": 90.02,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "17",
+    "ok": false,
+    "sec": 90.02,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "19",
+    "ok": false,
+    "sec": 90.03,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "120",
+    "ok": false,
+    "sec": 90.03,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "123",
+    "ok": false,
+    "sec": 90.02,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "129",
+    "ok": false,
+    "sec": 90.03,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "147",
+    "ok": false,
+    "sec": 90.03,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "161",
+    "ok": false,
+    "sec": 90.02,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "211",
+    "ok": false,
+    "sec": 90.02,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "273",
+    "ok": false,
+    "sec": 90.03,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "274",
+    "ok": false,
+    "sec": 90.07,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "287",
+    "ok": false,
+    "sec": 90.03,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "308",
+    "ok": false,
+    "sec": 90.03,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "310",
+    "ok": false,
+    "sec": 90.03,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "313",
+    "ok": false,
+    "sec": 90.03,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "324",
+    "ok": false,
+    "sec": 90.02,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "326",
+    "ok": false,
+    "sec": 90.02,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "346",
+    "ok": false,
+    "sec": 90.03,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "368",
+    "ok": false,
+    "sec": 90.03,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   }
+  ]
+ },
+ {
+  "name": "c07_minicpm5_15b",
+  "n": 20,
+  "score": 5,
+  "passed": [
+   "19",
+   "147",
+   "287",
+   "310",
+   "368"
+  ],
+  "avg": 90.5,
+  "max": 152.12,
+  "s1": 57.8,
+  "s1max": 90.793,
+  "s2": 33.0,
+  "s2max": 62.314,
+  "dropped": 16,
+  "both": 7,
+  "selfjudge": [
+   "15",
+   "19",
+   "120",
+   "161",
+   "326"
+  ],
+  "empty": [
+   "13",
+   "123",
+   "129",
+   "273",
+   "274",
+   "308",
+   "313"
+  ],
+  "tps": 44.9,
+  "jtps": 65.9,
+  "out_tok": 2386.0,
+  "think": 40,
+  "nsolve": 40,
+  "err": [
+   "client gone"
+  ],
+  "fp_peak": [
+   606,
+   1565
+  ],
+  "mem_gib": 10.6,
+  "swap_max": 600,
+  "swap_end": 414,
+  "swapout_gib": 3.6,
+  "id": "7",
+  "weights_added_gib": 8.49,
+  "questions": [
+   {
+    "task": "13",
+    "ok": false,
+    "sec": 90.03,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "15",
+    "ok": false,
+    "sec": 137.17,
+    "branches": 2,
+    "stage1": 75.216,
+    "stage2": 61.947,
+    "judge": "self",
+    "err": "FAILED (failures=1)"
+   },
+   {
+    "task": "17",
+    "ok": false,
+    "sec": 50.01,
+    "branches": 2,
+    "stage1": 43.018,
+    "stage2": 6.98,
+    "judge": "custom",
+    "err": "FAILED (failures=2)"
+   },
+   {
+    "task": "19",
+    "ok": true,
+    "sec": 122.07,
+    "branches": 2,
+    "stage1": 61.139,
+    "stage2": 60.929,
+    "judge": "self",
+    "err": ""
+   },
+   {
+    "task": "120",
+    "ok": false,
+    "sec": 152.12,
+    "branches": 1,
+    "stage1": 90.793,
+    "stage2": 61.32,
+    "judge": "self",
+    "err": "FAILED (failures=2)"
+   },
+   {
+    "task": "123",
+    "ok": false,
+    "sec": 90.02,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "129",
+    "ok": false,
+    "sec": 90.04,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "147",
+    "ok": true,
+    "sec": 69.8,
+    "branches": 2,
+    "stage1": 52.742,
+    "stage2": 17.028,
+    "judge": "custom",
+    "err": ""
+   },
+   {
+    "task": "161",
+    "ok": false,
+    "sec": 133.12,
+    "branches": 1,
+    "stage1": 70.803,
+    "stage2": 62.314,
+    "judge": "self",
+    "err": "FAILED (failures=1)"
+   },
+   {
+    "task": "211",
+    "ok": false,
+    "sec": 99.66,
+    "branches": 2,
+    "stage1": 64.312,
+    "stage2": 35.324,
+    "judge": "custom",
+    "err": "FAILED (errors=5)"
+   },
+   {
+    "task": "273",
+    "ok": false,
+    "sec": 90.03,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "274",
+    "ok": false,
+    "sec": 90.03,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "287",
+    "ok": true,
+    "sec": 55.72,
+    "branches": 2,
+    "stage1": 39.648,
+    "stage2": 16.055,
+    "judge": "custom",
+    "err": ""
+   },
+   {
+    "task": "308",
+    "ok": false,
+    "sec": 90.03,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "310",
+    "ok": true,
+    "sec": 77.47,
+    "branches": 2,
+    "stage1": 66.729,
+    "stage2": 10.717,
+    "judge": "custom",
+    "err": ""
+   },
+   {
+    "task": "313",
+    "ok": false,
+    "sec": 90.02,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "324",
+    "ok": false,
+    "sec": 43.92,
+    "branches": 2,
+    "stage1": 32.187,
+    "stage2": 11.727,
+    "judge": "custom",
+    "err": "FAILED (failures=4)"
+   },
+   {
+    "task": "326",
+    "ok": false,
+    "sec": 124.67,
+    "branches": 2,
+    "stage1": 62.646,
+    "stage2": 62.021,
+    "judge": "self",
+    "err": "FAILED (errors=4)"
+   },
+   {
+    "task": "346",
+    "ok": false,
+    "sec": 70.82,
+    "branches": 2,
+    "stage1": 62.461,
+    "stage2": 8.344,
+    "judge": "custom",
+    "err": "FAILED (errors=1)"
+   },
+   {
+    "task": "368",
+    "ok": true,
+    "sec": 43.94,
+    "branches": 2,
+    "stage1": 30.093,
+    "stage2": 13.83,
+    "judge": "custom",
+    "err": ""
+   }
+  ]
+ },
+ {
+  "name": "c03_qwen35_9b",
+  "n": 20,
+  "score": 5,
+  "passed": [
+   "13",
+   "19",
+   "123",
+   "129",
+   "368"
+  ],
+  "avg": 86.1,
+  "max": 108.55,
+  "s1": 62.7,
+  "s1max": 77.616,
+  "s2": 23.3,
+  "s2max": 31.701,
+  "dropped": 3,
+  "both": 0,
+  "selfjudge": [],
+  "empty": [],
+  "tps": 19.5,
+  "jtps": null,
+  "out_tok": 1084,
+  "think": 40,
+  "nsolve": 40,
+  "err": [
+   "client gone"
+  ],
+  "fp_peak": [
+   6030,
+   968,
+   873
+  ],
+  "mem_gib": 13.0,
+  "swap_max": 2588,
+  "swap_end": 420,
+  "swapout_gib": 72.3,
+  "n2tps": 59.1,
+  "id": "3",
+  "weights_added_gib": 5.29,
+  "questions": [
+   {
+    "task": "13",
+    "ok": true,
+    "sec": 87.96,
+    "branches": 2,
+    "stage1": 62.297,
+    "stage2": 25.54,
+    "judge": "custom",
+    "err": ""
+   },
+   {
+    "task": "15",
+    "ok": false,
+    "sec": 93.87,
+    "branches": 2,
+    "stage1": 69.829,
+    "stage2": 23.948,
+    "judge": "custom",
+    "err": "FAILED (failures=1)"
+   },
+   {
+    "task": "17",
+    "ok": false,
+    "sec": 84.16,
+    "branches": 2,
+    "stage1": 58.231,
+    "stage2": 25.854,
+    "judge": "custom",
+    "err": "FAILED (failures=3)"
+   },
+   {
+    "task": "19",
+    "ok": true,
+    "sec": 59.54,
+    "branches": 2,
+    "stage1": 39.643,
+    "stage2": 19.724,
+    "judge": "custom",
+    "err": ""
+   },
+   {
+    "task": "120",
+    "ok": false,
+    "sec": 97.99,
+    "branches": 1,
+    "stage1": 70.743,
+    "stage2": 27.119,
+    "judge": "custom",
+    "err": "FAILED (failures=2)"
+   },
+   {
+    "task": "123",
+    "ok": true,
+    "sec": 80.82,
+    "branches": 2,
+    "stage1": 58.124,
+    "stage2": 22.579,
+    "judge": "custom",
+    "err": ""
+   },
+   {
+    "task": "129",
+    "ok": true,
+    "sec": 99.46,
+    "branches": 1,
+    "stage1": 77.616,
+    "stage2": 21.763,
+    "judge": "custom",
+    "err": ""
+   },
+   {
+    "task": "147",
+    "ok": false,
+    "sec": 68.79,
+    "branches": 2,
+    "stage1": 52.657,
+    "stage2": 16.036,
+    "judge": "custom",
+    "err": "FAILED (failures=2)"
+   },
+   {
+    "task": "161",
+    "ok": false,
+    "sec": 93.04,
+    "branches": 2,
+    "stage1": 69.459,
+    "stage2": 23.489,
+    "judge": "custom",
+    "err": "FAILED (failures=1)"
+   },
+   {
+    "task": "211",
+    "ok": false,
+    "sec": 63.51,
+    "branches": 2,
+    "stage1": 42.011,
+    "stage2": 21.429,
+    "judge": "custom",
+    "err": "FAILED (errors=5)"
+   },
+   {
+    "task": "273",
+    "ok": false,
+    "sec": 99.26,
+    "branches": 2,
+    "stage1": 70.073,
+    "stage2": 29.097,
+    "judge": "custom",
+    "err": "TimeoutError"
+   },
+   {
+    "task": "274",
+    "ok": false,
+    "sec": 108.55,
+    "branches": 1,
+    "stage1": 76.752,
+    "stage2": 31.701,
+    "judge": "custom",
+    "err": "FAILED (errors=6)"
+   },
+   {
+    "task": "287",
+    "ok": false,
+    "sec": 89.88,
+    "branches": 2,
+    "stage1": 71.769,
+    "stage2": 18.035,
+    "judge": "custom",
+    "err": "FAILED (failures=5)"
+   },
+   {
+    "task": "308",
+    "ok": false,
+    "sec": 77.54,
+    "branches": 2,
+    "stage1": 56.75,
+    "stage2": 20.725,
+    "judge": "custom",
+    "err": "FAILED (failures=2)"
+   },
+   {
+    "task": "310",
+    "ok": false,
+    "sec": 88.23,
+    "branches": 2,
+    "stage1": 63.212,
+    "stage2": 24.938,
+    "judge": "custom",
+    "err": "FAILED (failures=1)"
+   },
+   {
+    "task": "313",
+    "ok": false,
+    "sec": 99.92,
+    "branches": 2,
+    "stage1": 74.997,
+    "stage2": 24.818,
+    "judge": "custom",
+    "err": "FAILED (errors=5)"
+   },
+   {
+    "task": "324",
+    "ok": false,
+    "sec": 75.28,
+    "branches": 2,
+    "stage1": 53.491,
+    "stage2": 21.723,
+    "judge": "custom",
+    "err": "FAILED (failures=4)"
+   },
+   {
+    "task": "326",
+    "ok": false,
+    "sec": 88.8,
+    "branches": 2,
+    "stage1": 66.791,
+    "stage2": 21.934,
+    "judge": "custom",
+    "err": "FAILED (failures=4)"
+   },
+   {
+    "task": "346",
+    "ok": false,
+    "sec": 87.57,
+    "branches": 2,
+    "stage1": 63.712,
+    "stage2": 23.774,
+    "judge": "custom",
+    "err": "FAILED (errors=1)"
+   },
+   {
+    "task": "368",
+    "ok": true,
+    "sec": 78.72,
+    "branches": 2,
+    "stage1": 56.244,
+    "stage2": 22.401,
+    "judge": "custom",
+    "err": ""
+   }
+  ]
+ },
+ {
+  "name": "c08_gemma4_12b",
+  "n": 20,
+  "score": 3,
+  "passed": [
+   "19",
+   "123",
+   "161"
+  ],
+  "avg": 70.8,
+  "max": 126.16,
+  "s1": 36.4,
+  "s1max": 62.028,
+  "s2": 34.4,
+  "s2max": 64.126,
+  "dropped": 0,
+  "both": 0,
+  "selfjudge": [
+   "13",
+   "129"
+  ],
+  "empty": [],
+  "tps": 14.3,
+  "jtps": 15.5,
+  "out_tok": 422.5,
+  "think": 0,
+  "nsolve": 40,
+  "err": [
+   "client gone"
+  ],
+  "fp_peak": [
+   2267,
+   1370
+  ],
+  "mem_gib": 10.0,
+  "swap_max": 1113,
+  "swap_end": 897,
+  "swapout_gib": 4.3,
+  "id": "8",
+  "weights_added_gib": 6.5,
+  "questions": [
+   {
+    "task": "13",
+    "ok": false,
+    "sec": 117.36,
+    "branches": 2,
+    "stage1": 54.769,
+    "stage2": 62.574,
+    "judge": "self",
+    "err": "TimeoutError"
+   },
+   {
+    "task": "15",
+    "ok": false,
+    "sec": 93.7,
+    "branches": 2,
+    "stage1": 44.389,
+    "stage2": 49.281,
+    "judge": "custom",
+    "err": "FAILED (failures=1)"
+   },
+   {
+    "task": "17",
+    "ok": false,
+    "sec": 54.25,
+    "branches": 2,
+    "stage1": 25.111,
+    "stage2": 29.114,
+    "judge": "custom",
+    "err": "FAILED (failures=3)"
+   },
+   {
+    "task": "19",
+    "ok": true,
+    "sec": 43.45,
+    "branches": 2,
+    "stage1": 21.487,
+    "stage2": 21.937,
+    "judge": "custom",
+    "err": ""
+   },
+   {
+    "task": "120",
+    "ok": false,
+    "sec": 72.05,
+    "branches": 2,
+    "stage1": 39.048,
+    "stage2": 32.978,
+    "judge": "custom",
+    "err": "FAILED (failures=2)"
+   },
+   {
+    "task": "123",
+    "ok": true,
+    "sec": 64.92,
+    "branches": 2,
+    "stage1": 34.66,
+    "stage2": 30.241,
+    "judge": "custom",
+    "err": ""
+   },
+   {
+    "task": "129",
+    "ok": false,
+    "sec": 126.16,
+    "branches": 2,
+    "stage1": 62.028,
+    "stage2": 64.126,
+    "judge": "self",
+    "err": "SyntaxError: expected 'except' or 'finally' block"
+   },
+   {
+    "task": "147",
+    "ok": false,
+    "sec": 54.27,
+    "branches": 2,
+    "stage1": 29.334,
+    "stage2": 24.909,
+    "judge": "custom",
+    "err": "FAILED (failures=2)"
+   },
+   {
+    "task": "161",
+    "ok": true,
+    "sec": 71.41,
+    "branches": 2,
+    "stage1": 35.281,
+    "stage2": 36.098,
+    "judge": "custom",
+    "err": ""
+   },
+   {
+    "task": "211",
+    "ok": false,
+    "sec": 48.23,
+    "branches": 2,
+    "stage1": 28.635,
+    "stage2": 19.575,
+    "judge": "custom",
+    "err": "FAILED (errors=5)"
+   },
+   {
+    "task": "273",
+    "ok": false,
+    "sec": 85.6,
+    "branches": 2,
+    "stage1": 44.83,
+    "stage2": 40.754,
+    "judge": "custom",
+    "err": "FAILED (failures=1, errors=3)"
+   },
+   {
+    "task": "274",
+    "ok": false,
+    "sec": 82.63,
+    "branches": 2,
+    "stage1": 43.177,
+    "stage2": 39.428,
+    "judge": "custom",
+    "err": "FAILED (failures=2, errors=1)"
+   },
+   {
+    "task": "287",
+    "ok": false,
+    "sec": 54.43,
+    "branches": 2,
+    "stage1": 26.824,
+    "stage2": 27.591,
+    "judge": "custom",
+    "err": "FAILED (failures=5)"
+   },
+   {
+    "task": "308",
+    "ok": false,
+    "sec": 81.52,
+    "branches": 2,
+    "stage1": 48.484,
+    "stage2": 33.022,
+    "judge": "custom",
+    "err": "FAILED (errors=6)"
+   },
+   {
+    "task": "310",
+    "ok": false,
+    "sec": 61.04,
+    "branches": 2,
+    "stage1": 32.638,
+    "stage2": 28.391,
+    "judge": "custom",
+    "err": "FAILED (failures=1)"
+   },
+   {
+    "task": "313",
+    "ok": false,
+    "sec": 114.53,
+    "branches": 2,
+    "stage1": 58.015,
+    "stage2": 56.499,
+    "judge": "custom",
+    "err": "FAILED (failures=3)"
+   },
+   {
+    "task": "324",
+    "ok": false,
+    "sec": 45.86,
+    "branches": 2,
+    "stage1": 22.293,
+    "stage2": 23.553,
+    "judge": "custom",
+    "err": "FAILED (failures=4)"
+   },
+   {
+    "task": "326",
+    "ok": false,
+    "sec": 48.94,
+    "branches": 2,
+    "stage1": 24.294,
+    "stage2": 24.639,
+    "judge": "custom",
+    "err": "FAILED (failures=4)"
+   },
+   {
+    "task": "346",
+    "ok": false,
+    "sec": 51.79,
+    "branches": 2,
+    "stage1": 26.954,
+    "stage2": 24.834,
+    "judge": "custom",
+    "err": "FAILED (errors=1)"
+   },
+   {
+    "task": "368",
+    "ok": false,
+    "sec": 44.45,
+    "branches": 2,
+    "stage1": 25.826,
+    "stage2": 18.623,
+    "judge": "custom",
+    "err": "FAILED (failures=1)"
+   }
+  ]
+ },
+ {
+  "name": "c14_llmjp42_8b",
+  "n": 14,
+  "score": 2,
+  "passed": [
+   "19",
+   "123"
+  ],
+  "avg": 82.5,
+  "max": 111.43,
+  "s1": 57.1,
+  "s1max": 84.289,
+  "s2": 24.8,
+  "s2max": 33.776,
+  "dropped": 3,
+  "both": 1,
+  "selfjudge": [
+   "13",
+   "15",
+   "17",
+   "19",
+   "120",
+   "147",
+   "161",
+   "211",
+   "273",
+   "274",
+   "287",
+   "308"
+  ],
+  "empty": [
+   "129"
+  ],
+  "tps": 20.9,
+  "jtps": null,
+  "out_tok": 1036.0,
+  "think": 28,
+  "nsolve": 28,
+  "err": [
+   "client gone"
+  ],
+  "fp_peak": [
+   5777,
+   2227,
+   2489
+  ],
+  "mem_gib": 15.3,
+  "swap_max": 3084,
+  "swap_end": 3039,
+  "swapout_gib": 93.5,
+  "n2tps": 54.3,
+  "id": "14",
+  "weights_added_gib": 5.12,
+  "questions": [
+   {
+    "task": "13",
+    "ok": false,
+    "sec": 101.75,
+    "branches": 2,
+    "stage1": 74.506,
+    "stage2": 27.198,
+    "judge": "self",
+    "err": "FAILED (failures=1, errors=1)"
+   },
+   {
+    "task": "15",
+    "ok": false,
+    "sec": 77.02,
+    "branches": 2,
+    "stage1": 54.359,
+    "stage2": 22.649,
+    "judge": "self",
+    "err": "FAILED (failures=1)"
+   },
+   {
+    "task": "17",
+    "ok": false,
+    "sec": 60.96,
+    "branches": 2,
+    "stage1": 40.605,
+    "stage2": 20.328,
+    "judge": "self",
+    "err": "FAILED (failures=3)"
+   },
+   {
+    "task": "19",
+    "ok": true,
+    "sec": 65.43,
+    "branches": 2,
+    "stage1": 44.12,
+    "stage2": 21.292,
+    "judge": "self",
+    "err": ""
+   },
+   {
+    "task": "120",
+    "ok": false,
+    "sec": 69.4,
+    "branches": 2,
+    "stage1": 46.069,
+    "stage2": 23.299,
+    "judge": "self",
+    "err": "FAILED (errors=4)"
+   },
+   {
+    "task": "123",
+    "ok": true,
+    "sec": 89.18,
+    "branches": 2,
+    "stage1": 55.259,
+    "stage2": 33.776,
+    "judge": "custom",
+    "err": ""
+   },
+   {
+    "task": "129",
+    "ok": false,
+    "sec": 90.09,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "147",
+    "ok": false,
+    "sec": 58.91,
+    "branches": 2,
+    "stage1": 41.836,
+    "stage2": 17.02,
+    "judge": "self",
+    "err": "FAILED (failures=2)"
+   },
+   {
+    "task": "161",
+    "ok": false,
+    "sec": 86.84,
+    "branches": 2,
+    "stage1": 58.8,
+    "stage2": 27.997,
+    "judge": "self",
+    "err": "FAILED (failures=1)"
+   },
+   {
+    "task": "211",
+    "ok": false,
+    "sec": 73.4,
+    "branches": 2,
+    "stage1": 49.077,
+    "stage2": 24.297,
+    "judge": "self",
+    "err": "FAILED (errors=5)"
+   },
+   {
+    "task": "273",
+    "ok": false,
+    "sec": 98.18,
+    "branches": 2,
+    "stage1": 71.414,
+    "stage2": 26.735,
+    "judge": "self",
+    "err": "FAILED (failures=1, errors=4)"
+   },
+   {
+    "task": "274",
+    "ok": false,
+    "sec": 111.43,
+    "branches": 1,
+    "stage1": 84.289,
+    "stage2": 27.111,
+    "judge": "self",
+    "err": "SyntaxError: closing parenthesis ')' does not match opening parenthesis '{'"
+   },
+   {
+    "task": "287",
+    "ok": false,
+    "sec": 72.66,
+    "branches": 2,
+    "stage1": 48.143,
+    "stage2": 24.489,
+    "judge": "self",
+    "err": "FAILED (failures=5)"
+   },
+   {
+    "task": "308",
+    "ok": false,
+    "sec": 100.23,
+    "branches": 2,
+    "stage1": 73.45,
+    "stage2": 26.737,
+    "judge": "self",
+    "err": "FAILED (failures=1, errors=1)"
+   }
+  ]
+ },
+ {
+  "name": "c15_inkling2_split",
+  "n": 20,
+  "score": 0,
+  "passed": [],
+  "avg": 90.0,
+  "max": 90.11,
+  "s1": 0,
+  "s1max": 0,
+  "s2": 0,
+  "s2max": 0,
+  "dropped": 40,
+  "both": 20,
+  "selfjudge": [],
+  "empty": [
+   "13",
+   "15",
+   "17",
+   "19",
+   "120",
+   "123",
+   "129",
+   "147",
+   "161",
+   "211",
+   "273",
+   "274",
+   "287",
+   "308",
+   "310",
+   "313",
+   "324",
+   "326",
+   "346",
+   "368"
+  ],
+  "tps": 3.3,
+  "jtps": null,
+  "out_tok": null,
+  "think": 20,
+  "nsolve": 40,
+  "err": [
+   "client gone"
+  ],
+  "fp_peak": [
+   5890,
+   4387,
+   876
+  ],
+  "mem_gib": 10.8,
+  "swap_max": 2283,
+  "swap_end": 2161,
+  "swapout_gib": 4.8,
+  "n2tps": 82.7,
+  "id": "15",
+  "weights_added_gib": 0,
+  "questions": [
+   {
+    "task": "13",
+    "ok": false,
+    "sec": 90.11,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "15",
+    "ok": false,
+    "sec": 90.02,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "17",
+    "ok": false,
+    "sec": 90.02,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "19",
+    "ok": false,
+    "sec": 90.01,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "120",
+    "ok": false,
+    "sec": 90.03,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "123",
+    "ok": false,
+    "sec": 90.02,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "129",
+    "ok": false,
+    "sec": 90.02,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "147",
+    "ok": false,
+    "sec": 90.01,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "161",
+    "ok": false,
+    "sec": 90.01,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "211",
+    "ok": false,
+    "sec": 90.01,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "273",
+    "ok": false,
+    "sec": 90.02,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "274",
+    "ok": false,
+    "sec": 90.02,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "287",
+    "ok": false,
+    "sec": 90.02,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "308",
+    "ok": false,
+    "sec": 90.02,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "310",
+    "ok": false,
+    "sec": 90.03,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "313",
+    "ok": false,
+    "sec": 90.01,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "324",
+    "ok": false,
+    "sec": 90.01,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "326",
+    "ok": false,
+    "sec": 90.02,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "346",
+    "ok": false,
+    "sec": 90.02,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "368",
+    "ok": false,
+    "sec": 90.01,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   }
+  ]
+ },
+ {
+  "name": "c06_bonsai27b_ptq1",
+  "n": 20,
+  "score": 0,
+  "passed": [],
+  "avg": 90.0,
+  "max": 90.07,
+  "s1": 0,
+  "s1max": 0,
+  "s2": 0,
+  "s2max": 0,
+  "dropped": 40,
+  "both": 20,
+  "selfjudge": [],
+  "empty": [
+   "13",
+   "15",
+   "17",
+   "19",
+   "120",
+   "123",
+   "129",
+   "147",
+   "161",
+   "211",
+   "273",
+   "274",
+   "287",
+   "308",
+   "310",
+   "313",
+   "324",
+   "326",
+   "346",
+   "368"
+  ],
+  "tps": 9.8,
+  "jtps": null,
+  "out_tok": null,
+  "think": 40,
+  "nsolve": 40,
+  "err": [
+   "client gone"
+  ],
+  "fp_peak": [
+   5409,
+   2195,
+   998
+  ],
+  "mem_gib": 13.9,
+  "swap_max": 2299,
+  "swap_end": 2291,
+  "swapout_gib": 6.2,
+  "n2tps": null,
+  "id": "6",
+  "weights_added_gib": 5.58,
+  "questions": [
+   {
+    "task": "13",
+    "ok": false,
+    "sec": 90.07,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "15",
+    "ok": false,
+    "sec": 90.02,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "17",
+    "ok": false,
+    "sec": 90.02,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "19",
+    "ok": false,
+    "sec": 90.02,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "120",
+    "ok": false,
+    "sec": 90.02,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "123",
+    "ok": false,
+    "sec": 90.01,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "129",
+    "ok": false,
+    "sec": 90.01,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "147",
+    "ok": false,
+    "sec": 90.02,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "161",
+    "ok": false,
+    "sec": 90.03,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "211",
+    "ok": false,
+    "sec": 90.01,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "273",
+    "ok": false,
+    "sec": 90.03,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "274",
+    "ok": false,
+    "sec": 90.03,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "287",
+    "ok": false,
+    "sec": 90.02,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "308",
+    "ok": false,
+    "sec": 90.03,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "310",
+    "ok": false,
+    "sec": 90.03,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "313",
+    "ok": false,
+    "sec": 90.03,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "324",
+    "ok": false,
+    "sec": 90.03,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "326",
+    "ok": false,
+    "sec": 90.03,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "346",
+    "ok": false,
+    "sec": 90.03,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "368",
+    "ok": false,
+    "sec": 90.04,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   }
+  ]
+ },
+ {
+  "name": "c10_dory2_4b",
+  "n": 20,
+  "score": 0,
+  "passed": [],
+  "avg": 90.0,
+  "max": 90.03,
+  "s1": 0,
+  "s1max": 0,
+  "s2": 0,
+  "s2max": 0,
+  "dropped": 40,
+  "both": 20,
+  "selfjudge": [],
+  "empty": [
+   "13",
+   "15",
+   "17",
+   "19",
+   "120",
+   "123",
+   "129",
+   "147",
+   "161",
+   "211",
+   "273",
+   "274",
+   "287",
+   "308",
+   "310",
+   "313",
+   "324",
+   "326",
+   "346",
+   "368"
+  ],
+  "tps": 22.4,
+  "jtps": null,
+  "out_tok": 1913,
+  "think": 40,
+  "nsolve": 40,
+  "err": [
+   "client gone"
+  ],
+  "fp_peak": [
+   5895,
+   950,
+   883
+  ],
+  "mem_gib": 10.1,
+  "swap_max": 1047,
+  "swap_end": 900,
+  "swapout_gib": 2.8,
+  "n2tps": 81.0,
+  "id": "10",
+  "weights_added_gib": 2.57,
+  "questions": [
+   {
+    "task": "13",
+    "ok": false,
+    "sec": 90.02,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "15",
+    "ok": false,
+    "sec": 90.03,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "17",
+    "ok": false,
+    "sec": 90.02,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "19",
+    "ok": false,
+    "sec": 90.03,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "120",
+    "ok": false,
+    "sec": 90.02,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "123",
+    "ok": false,
+    "sec": 90.01,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "129",
+    "ok": false,
+    "sec": 90.02,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "147",
+    "ok": false,
+    "sec": 90.01,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "161",
+    "ok": false,
+    "sec": 90.01,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "211",
+    "ok": false,
+    "sec": 90.01,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "273",
+    "ok": false,
+    "sec": 90.01,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "274",
+    "ok": false,
+    "sec": 90.01,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "287",
+    "ok": false,
+    "sec": 90.01,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "308",
+    "ok": false,
+    "sec": 90.01,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "310",
+    "ok": false,
+    "sec": 90.01,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "313",
+    "ok": false,
+    "sec": 90.01,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "324",
+    "ok": false,
+    "sec": 90.0,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "326",
+    "ok": false,
+    "sec": 90.0,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "346",
+    "ok": false,
+    "sec": 90.01,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "368",
+    "ok": false,
+    "sec": 90.01,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   }
+  ]
+ },
+ {
+  "name": "c11_loyal6gb",
+  "n": 20,
+  "score": 0,
+  "passed": [],
+  "avg": 90.0,
+  "max": 90.03,
+  "s1": 0,
+  "s1max": 0,
+  "s2": 0,
+  "s2max": 0,
+  "dropped": 40,
+  "both": 20,
+  "selfjudge": [],
+  "empty": [
+   "13",
+   "15",
+   "17",
+   "19",
+   "120",
+   "123",
+   "129",
+   "147",
+   "161",
+   "211",
+   "273",
+   "274",
+   "287",
+   "308",
+   "310",
+   "313",
+   "324",
+   "326",
+   "346",
+   "368"
+  ],
+  "tps": 2.7,
+  "jtps": null,
+  "out_tok": null,
+  "think": 40,
+  "nsolve": 40,
+  "err": [
+   "client gone"
+  ],
+  "fp_peak": [
+   2716,
+   992
+  ],
+  "mem_gib": 9.4,
+  "swap_max": 0,
+  "swap_end": -453,
+  "swapout_gib": 0.1,
+  "id": "11",
+  "weights_added_gib": 5.74,
+  "questions": [
+   {
+    "task": "13",
+    "ok": false,
+    "sec": 90.03,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "15",
+    "ok": false,
+    "sec": 90.01,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "17",
+    "ok": false,
+    "sec": 90.02,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "19",
+    "ok": false,
+    "sec": 90.02,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "120",
+    "ok": false,
+    "sec": 90.01,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "123",
+    "ok": false,
+    "sec": 90.01,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "129",
+    "ok": false,
+    "sec": 90.02,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "147",
+    "ok": false,
+    "sec": 90.02,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "161",
+    "ok": false,
+    "sec": 90.02,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "211",
+    "ok": false,
+    "sec": 90.01,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "273",
+    "ok": false,
+    "sec": 90.01,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "274",
+    "ok": false,
+    "sec": 90.01,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "287",
+    "ok": false,
+    "sec": 90.01,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "308",
+    "ok": false,
+    "sec": 90.01,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "310",
+    "ok": false,
+    "sec": 90.01,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "313",
+    "ok": false,
+    "sec": 90.01,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "324",
+    "ok": false,
+    "sec": 90.01,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "326",
+    "ok": false,
+    "sec": 90.02,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "346",
+    "ok": false,
+    "sec": 90.01,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "368",
+    "ok": false,
+    "sec": 90.01,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   }
+  ]
+ },
+ {
+  "name": "c12_majorana1",
+  "n": 20,
+  "score": 0,
+  "passed": [],
+  "avg": 90.0,
+  "max": 90.03,
+  "s1": 0,
+  "s1max": 0,
+  "s2": 0,
+  "s2max": 0,
+  "dropped": 40,
+  "both": 20,
+  "selfjudge": [],
+  "empty": [
+   "13",
+   "15",
+   "17",
+   "19",
+   "120",
+   "123",
+   "129",
+   "147",
+   "161",
+   "211",
+   "273",
+   "274",
+   "287",
+   "308",
+   "310",
+   "313",
+   "324",
+   "326",
+   "346",
+   "368"
+  ],
+  "tps": 10.2,
+  "jtps": null,
+  "out_tok": null,
+  "think": 40,
+  "nsolve": 40,
+  "err": [
+   "client gone"
+  ],
+  "fp_peak": [
+   1673,
+   872
+  ],
+  "mem_gib": 7.8,
+  "swap_max": 398,
+  "swap_end": 301,
+  "swapout_gib": 1.2,
+  "id": "12",
+  "weights_added_gib": 5.32,
+  "questions": [
+   {
+    "task": "13",
+    "ok": false,
+    "sec": 90.03,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "15",
+    "ok": false,
+    "sec": 90.02,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "17",
+    "ok": false,
+    "sec": 90.03,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "19",
+    "ok": false,
+    "sec": 90.02,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "120",
+    "ok": false,
+    "sec": 90.03,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "123",
+    "ok": false,
+    "sec": 90.03,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "129",
+    "ok": false,
+    "sec": 90.02,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "147",
+    "ok": false,
+    "sec": 90.03,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "161",
+    "ok": false,
+    "sec": 90.03,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "211",
+    "ok": false,
+    "sec": 90.03,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "273",
+    "ok": false,
+    "sec": 90.03,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "274",
+    "ok": false,
+    "sec": 90.02,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "287",
+    "ok": false,
+    "sec": 90.02,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "308",
+    "ok": false,
+    "sec": 90.01,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "310",
+    "ok": false,
+    "sec": 90.02,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "313",
+    "ok": false,
+    "sec": 90.01,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "324",
+    "ok": false,
+    "sec": 90.01,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "326",
+    "ok": false,
+    "sec": 90.01,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "346",
+    "ok": false,
+    "sec": 90.01,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "368",
+    "ok": false,
+    "sec": 90.03,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   }
+  ]
+ },
+ {
+  "name": "c18a_glimmer_ora_llama",
+  "n": 20,
+  "score": 0,
+  "passed": [],
+  "avg": 90.1,
+  "max": 90.13,
+  "s1": 0,
+  "s1max": 0,
+  "s2": 0,
+  "s2max": 0,
+  "dropped": 40,
+  "both": 20,
+  "selfjudge": [],
+  "empty": [
+   "13",
+   "15",
+   "17",
+   "19",
+   "120",
+   "123",
+   "129",
+   "147",
+   "161",
+   "211",
+   "273",
+   "274",
+   "287",
+   "308",
+   "310",
+   "313",
+   "324",
+   "326",
+   "346",
+   "368"
+  ],
+  "tps": 9.0,
+  "jtps": null,
+  "out_tok": null,
+  "think": 40,
+  "nsolve": 40,
+  "err": [
+   "client gone"
+  ],
+  "fp_peak": [
+   777,
+   890
+  ],
+  "mem_gib": 11.6,
+  "swap_max": 721,
+  "swap_end": -648,
+  "swapout_gib": 21.5,
+  "id": "18a",
+  "weights_added_gib": 10.02,
+  "questions": [
+   {
+    "task": "13",
+    "ok": false,
+    "sec": 90.13,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "15",
+    "ok": false,
+    "sec": 90.04,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "17",
+    "ok": false,
+    "sec": 90.07,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "19",
+    "ok": false,
+    "sec": 90.08,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "120",
+    "ok": false,
+    "sec": 90.08,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "123",
+    "ok": false,
+    "sec": 90.08,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "129",
+    "ok": false,
+    "sec": 90.09,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "147",
+    "ok": false,
+    "sec": 90.08,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "161",
+    "ok": false,
+    "sec": 90.04,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "211",
+    "ok": false,
+    "sec": 90.02,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "273",
+    "ok": false,
+    "sec": 90.08,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "274",
+    "ok": false,
+    "sec": 90.08,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "287",
+    "ok": false,
+    "sec": 90.08,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "308",
+    "ok": false,
+    "sec": 90.08,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "310",
+    "ok": false,
+    "sec": 90.06,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "313",
+    "ok": false,
+    "sec": 90.09,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "324",
+    "ok": false,
+    "sec": 90.07,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "326",
+    "ok": false,
+    "sec": 90.03,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "346",
+    "ok": false,
+    "sec": 90.03,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   },
+   {
+    "task": "368",
+    "ok": false,
+    "sec": 90.03,
+    "branches": 0,
+    "stage1": null,
+    "stage2": null,
+    "judge": "",
+    "err": "EmptyCode"
+   }
+  ]
+ }
+]

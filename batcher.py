@@ -301,75 +301,125 @@ class ContinuousBatchScheduler:
         """Run ONE DFlash-2 speculative verify cycle for a solo active slot. Returns True if finished."""
         eng = self.engine
         draft = eng.draft
-        from engine import dflash_mlx
+        from engine import (
+            dflash_mlx,
+            extract_pend_stats_mlx,
+            pend_verify_from_stats,
+            verify_qmm_armed,
+        )
 
         if slot.draft_cache is None:
             slot.draft_cache = draft.make_cache()
         block_size = draft.config.block_size
         mask_id = draft.config.mask_token_id
         rem = slot.job.max_tokens - len(slot.gen_ids)
-        bs = min(slot.cur_bs, block_size, rem + 1)
+        bs = min(slot.cur_bs if eng.dflash_adaptive else block_size, block_size, rem + 1)
         if bs <= 1 or slot.job.cancel_ev.is_set():
             return True
 
-        block = mx.array([[slot.last_tok] + [mask_id] * (bs - 1)], dtype=mx.int32)
-        draft_tokens, draft_indices, draft_probs = draft.propose(
-            block, slot.tail_hidden, slot.draft_cache, slot.job.temperature, logits_start=1
+        engram_active = eng.engram is not None and slot.job.engram_mode != "off"
+        use_pend = (
+            getattr(eng, "dflash_verify_mode", "strict") == "pend"
+            and extract_pend_stats_mlx is not None
+            and pend_verify_from_stats is not None
         )
-        mx.eval(draft_tokens)
+        vocab_sel = None
+        if getattr(eng, "draft_vocab", None) is not None:
+            recent_ids = (list(slot.tail_token_ids) + slot.gen_ids)[-64:]
+            vocab_sel = eng.draft_vocab.select([recent_ids])
 
-        verify_input = mx.concatenate([mx.array([[slot.last_tok]], dtype=mx.int32), draft_tokens], axis=1)
-        if eng.engram is not None and slot.job.engram_mode != "off":
-            eng.engram.mode = slot.job.engram_mode
-            alpha_d = eng.engram.alpha_for_entropy(slot.last_H)
-            if alpha_d > 0.0:
-                ctx_v = list(slot.tail_token_ids) + slot.gen_ids[-8:] + draft_tokens[0].tolist()
-                eng.engram.set_context(ctx_v, alpha=alpha_d, is_decode=True)
-        self._set_gm(eng, slot.job.gm_active)
-        try:
-            v_logits = eng.model(verify_input, cache=slot.single_cache)
-        finally:
-            self._set_gm(eng, False)
-            if eng.engram is not None:
-                eng.engram.clear_context()
-        v_hidden = mx.concatenate(eng.model._hidden_states, axis=-1).astype(mx.bfloat16)
+        with dflash_mlx.wired_limit(eng.model, [dflash_mlx.generation_stream]):
+            with mx.stream(dflash_mlx.generation_stream):
+                block = mx.array([[slot.last_tok] + [mask_id] * (bs - 1)], dtype=mx.int32)
+                if verify_qmm_armed is not None and getattr(eng, "verify_kernels_active", False):
+                    with verify_qmm_armed(True):
+                        draft_tokens, draft_indices, draft_probs = draft.propose(
+                            block, slot.tail_hidden, slot.draft_cache, slot.job.temperature,
+                            logits_start=1, vocab_selection=vocab_sel,
+                        )
+                else:
+                    draft_tokens, draft_indices, draft_probs = draft.propose(
+                        block, slot.tail_hidden, slot.draft_cache, slot.job.temperature,
+                        logits_start=1, vocab_selection=vocab_sel,
+                    )
 
-        if slot.job.temperature > 1e-5:
-            target_probs = dflash_mlx._sampling_probs(v_logits, slot.job.temperature, slot.job.top_p, 0)
-            mx.eval(target_probs, v_hidden)
-            accepted, bonus = dflash_mlx._rejection_sample(draft_tokens, target_probs, draft_probs, draft_indices)
-        else:
-            target_tokens = mx.argmax(v_logits, axis=-1)
-            mx.eval(target_tokens, v_hidden)
-            d_list = draft_tokens[0].tolist()
-            t_list = target_tokens[0].tolist()
-            accepted = next((i for i in range(len(d_list)) if d_list[i] != t_list[i]), len(d_list))
-            bonus = t_list[accepted]
+                if engram_active:
+                    mx.eval(draft_tokens)
+                    eng.engram.mode = slot.job.engram_mode
+                    alpha_d = eng.engram.alpha_for_entropy(slot.last_H)
+                    if alpha_d > 0.0:
+                        ctx_v = list(slot.tail_token_ids) + slot.gen_ids[-8:] + draft_tokens[0].tolist()
+                        eng.engram.set_context(ctx_v, alpha=alpha_d, is_decode=True)
 
-        acc_logits = v_logits[0, : accepted + 1, :].astype(mx.float32)
-        acc_lse = mx.logsumexp(acc_logits, axis=-1, keepdims=True)
-        acc_H = mx.maximum(acc_lse[..., 0] - mx.sum(mx.exp(acc_logits - acc_lse) * acc_logits, axis=-1), 0.0)
-        mx.eval(acc_H)
-        acc_H_list = acc_H.tolist()
-        slot.last_H = float(acc_H_list[-1]) if acc_H_list else 0.0
+                verify_input = mx.concatenate([mx.array([[slot.last_tok]], dtype=mx.int32), draft_tokens], axis=1)
+                self._set_gm(eng, slot.job.gm_active)
+                try:
+                    if verify_qmm_armed is not None and getattr(eng, "verify_kernels_active", False):
+                        with verify_qmm_armed(True):
+                            v_logits = eng.model(verify_input, cache=slot.single_cache)
+                    else:
+                        v_logits = eng.model(verify_input, cache=slot.single_cache)
+                finally:
+                    self._set_gm(eng, False)
+                    if eng.engram is not None:
+                        eng.engram.clear_context()
+                v_hidden = mx.concatenate(eng.model._hidden_states, axis=-1).astype(mx.bfloat16)
 
-        d_list = draft_tokens[0].tolist()
-        new_tokens = (d_list[:accepted] + [bonus])[:rem]
-        eng.stats["dflash_cycles"] += 1
-        eng.stats["dflash_accepted_tokens"] += len(new_tokens)
-        self.stats["dflash_single_steps"] += 1
+                c_vals_list = None
+                if slot.job.temperature > 1e-5:
+                    target_probs = dflash_mlx._sampling_probs(v_logits, slot.job.temperature, slot.job.top_p, 0)
+                    mx.eval(draft_tokens, target_probs, v_hidden)
+                    accepted, bonus = dflash_mlx._rejection_sample(draft_tokens, target_probs, draft_probs, draft_indices)
+                elif use_pend:
+                    top1_ids, r_vals, c_vals = extract_pend_stats_mlx(v_logits, draft_tokens)
+                    mx.eval(draft_tokens, top1_ids, r_vals, c_vals, v_hidden)
+                    d_list = draft_tokens[0].tolist()
+                    t_list = top1_ids.tolist()
+                    c_vals_list = c_vals.tolist()
+                    accepted, bonus, p_st = pend_verify_from_stats(
+                        d_list, t_list, r_vals.tolist(), c_vals_list, eng.pend_config
+                    )
+                    eng.stats["pend_rescued_mismatches"] += p_st["pend_rescued_mismatches"]
+                    eng.stats["pend_concurrent_spans"] += p_st["pend_concurrent_spans"]
+                else:
+                    target_tokens = mx.argmax(v_logits, axis=-1)
+                    mx.eval(draft_tokens, target_tokens, v_hidden)
+                    d_list = draft_tokens[0].tolist()
+                    t_list = target_tokens[0].tolist()
+                    accepted = next((i for i in range(len(d_list)) if d_list[i] != t_list[i]), len(d_list))
+                    bonus = t_list[accepted]
 
-        trim_t = (bs - 1) - accepted
-        if trim_t > 0:
-            dflash_mlx._trim_recent_cache(slot.single_cache, trim_t)
-        if accepted >= bs - 2:
-            slot.cur_bs = block_size
-        elif accepted >= 4:
-            slot.cur_bs = min(block_size, max(slot.cur_bs, 12))
-        elif accepted <= 1:
-            slot.cur_bs = 6
-        slot.tail_hidden = v_hidden[:, : accepted + 1, :]
+                if engram_active:
+                    acc_logits = v_logits[0, : accepted + 1, :].astype(mx.float32)
+                    acc_lse = mx.logsumexp(acc_logits, axis=-1, keepdims=True)
+                    acc_H = mx.maximum(acc_lse[..., 0] - mx.sum(mx.exp(acc_logits - acc_lse) * acc_logits, axis=-1), 0.0)
+                    mx.eval(acc_H)
+                    acc_H_list = acc_H.tolist()
+                elif c_vals_list is not None:
+                    acc_H_list = [max(0.0, 1.0 - float(c)) for c in c_vals_list[: accepted + 1]]
+                else:
+                    acc_H_list = [0.0] * (accepted + 1)
+                slot.last_H = float(acc_H_list[-1]) if acc_H_list else 0.0
 
+                d_list = draft_tokens[0].tolist()
+                new_tokens = (d_list[:accepted] + [bonus])[:rem]
+                eng.stats["dflash_cycles"] += 1
+                eng.stats["dflash_accepted_tokens"] += len(new_tokens)
+                self.stats["dflash_single_steps"] += 1
+
+                trim_t = (bs - 1) - accepted
+                if trim_t > 0:
+                    dflash_mlx._trim_recent_cache(slot.single_cache, trim_t)
+                if eng.dflash_adaptive:
+                    if accepted >= bs - 2:
+                        slot.cur_bs = block_size
+                    elif accepted >= 4:
+                        slot.cur_bs = min(block_size, max(slot.cur_bs, 12))
+                    elif accepted <= 1:
+                        slot.cur_bs = 6
+                slot.tail_hidden = v_hidden[:, : accepted + 1, :]
+
+        prev_len = len(slot.gen_ids)
         done = False
         for idx_t, t in enumerate(new_tokens):
             if t in eng.eos_ids:
@@ -388,6 +438,8 @@ class ContinuousBatchScheduler:
             if len(slot.gen_ids) >= slot.job.max_tokens:
                 done = True
                 break
+        if getattr(eng, "low_memory_mode", False) and (len(slot.gen_ids) // 128) > (prev_len // 128):
+            mx.clear_cache()
         return done
 
     def _step_single_ar(self, slot: _ActiveSlot) -> bool:

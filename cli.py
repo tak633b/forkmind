@@ -132,6 +132,13 @@ def main() -> None:
 
     p_doc = sub.add_parser("doctor", help="Check live ForkMind server health and accelerators")
     p_doc.add_argument("--url", default="http://127.0.0.1:18940")
+    p_doc.add_argument("--think-url", default=None, help="Instead, ask one model endpoint (…/v1) one question and check its thinking setting")
+    p_doc.add_argument("--think-model", default=None, help="Model ID for --think-url (auto-detected if omitted)")
+    p_doc.add_argument("--think-expect", choices=["off", "short", "any"], default="any", help="off: no thinking at all, short: thinking within --think-max-chars")
+    p_doc.add_argument("--think-max-chars", type=int, default=2000)
+    p_doc.add_argument("--think-limit-sec", type=float, default=70.0, help="Same limit as one council worker")
+    p_doc.add_argument("--think-effort", default="none", help="reasoning_effort to send (forkmind-council sends none to workers and low to the judge)")
+    p_doc.add_argument("--think-extra-body", type=json.loads, default=None, metavar="JSON", help="Extra request fields to try")
 
     p_bn = sub.add_parser("bench", help="Run live benchmark against a running ForkMind server")
     p_bn.add_argument("--url", default="http://127.0.0.1:18940")
@@ -154,6 +161,14 @@ def main() -> None:
     elif args.cmd == "sleep":
         _cmd_sleep(args.url, force=args.force)
     elif args.cmd == "doctor":
+        if args.think_url:
+            from think_check import check_thinking, format_report
+            result = check_thinking(
+                args.think_url, model=args.think_model, expect=args.think_expect, max_think_chars=args.think_max_chars,
+                limit_sec=args.think_limit_sec, reasoning_effort=args.think_effort, extra_body=args.think_extra_body,
+            )
+            print(format_report(result))
+            sys.exit(0 if result["ok"] else 1)
         _cmd_doctor(args.url)
     elif args.cmd == "bench":
         _cmd_bench(args.url)

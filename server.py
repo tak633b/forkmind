@@ -44,6 +44,11 @@ from structured import extract_and_validate_json, parse_tool_calls, prepare_mess
 from vision import ForkMindVision, message_has_images
 
 try:
+    import mlx.core as mx
+except Exception:
+    mx = None  # type: ignore[assignment]
+
+try:
     from batcher import ContinuousBatchScheduler
     from council import ForkMindCouncil
     from engine import DEFAULT_DRAFT_DIR, DEFAULT_ENGRAM_ADAPTER, ForkMindEngine, GLIMMER_DIR, GLIMMER_LORA
@@ -140,6 +145,9 @@ class ForkMindState:
         embed_model: Optional[str] = None,
         served_model_name: Optional[str] = None,
         max_batch_size: int = 8,
+        peer_extra_body: Optional[dict] = None,
+        council_judge_extra_body: Optional[dict] = None,
+        swarm_extra_body: Optional[dict] = None,
         backend_url: Optional[str] = None,
         backend_model: Optional[str] = None,
         backend_api_key: str = "",
@@ -166,7 +174,7 @@ class ForkMindState:
             self.index = HybridKnowledgeIndex(self.docs) if HybridKnowledgeIndex is not None else None
             self.search_client = SearXNGClient(search_url) if (search_url and SearXNGClient is not None) else None
             self.peer = (
-                PeerOracleClient(peer_url, model_id=peer_model, api_key=peer_api_key)
+                PeerOracleClient(peer_url, model_id=peer_model, api_key=peer_api_key, extra_body=peer_extra_body)
                 if (peer_url and PeerOracleClient is not None)
                 else None
             )
@@ -176,12 +184,12 @@ class ForkMindState:
                 else None
             )
             self.council_judge = (
-                PeerOracleClient(council_judge_url, model_id=council_judge_model, timeout_sec=60.0)
+                PeerOracleClient(council_judge_url, model_id=council_judge_model, timeout_sec=60.0, extra_body=council_judge_extra_body)
                 if (council_judge_url and PeerOracleClient is not None)
                 else self.peer
             )
             self.swarm_peer = (
-                PeerOracleClient(swarm_url, model_id=swarm_model, timeout_sec=90.0)
+                PeerOracleClient(swarm_url, model_id=swarm_model, timeout_sec=90.0, extra_body=swarm_extra_body)
                 if (swarm_url and PeerOracleClient is not None)
                 else None
             )
@@ -219,17 +227,17 @@ class ForkMindState:
             self.index = _HKI(self.docs)
             self.udr = _UDR(self.engine, self.index)
             self.search_client = _SXC(search_url) if search_url else None
-            self.peer = _POC(peer_url, model_id=peer_model, api_key=peer_api_key) if peer_url else None
+            self.peer = _POC(peer_url, model_id=peer_model, api_key=peer_api_key, extra_body=peer_extra_body) if peer_url else None
             self.rescue = _KR(self.index, search_client=self.search_client, peer=self.peer)
             self.vision = ForkMindVision(model_dir=model_dir, profile=self.profile)
             self.scheduler = _CBS(self.engine, max_batch_size=max_batch_size)
             self.council_judge = (
-                _POC(council_judge_url, model_id=council_judge_model, timeout_sec=60.0)
+                _POC(council_judge_url, model_id=council_judge_model, timeout_sec=60.0, extra_body=council_judge_extra_body)
                 if council_judge_url
                 else self.peer
             )
             self.swarm_peer = (
-                _POC(swarm_url, model_id=swarm_model, timeout_sec=90.0)
+                _POC(swarm_url, model_id=swarm_model, timeout_sec=90.0, extra_body=swarm_extra_body)
                 if swarm_url
                 else None
             )
@@ -981,6 +989,11 @@ def make_handler(state: ForkMindState):
                 verify_script = body.get("verify_script")
                 preset = body.get("preset")
                 blackboard_rounds = int(body.get("blackboard_rounds", 1))
+                try:
+                    check_council_extra_bodies(body)
+                except ValueError as e:
+                    self._send_json(400, {"error": {"message": str(e), "type": "invalid_request_error"}})
+                    return
                 text, c_meta = state.council.solve(
                     messages=messages,
                     max_tokens=max_tokens,
@@ -993,6 +1006,7 @@ def make_handler(state: ForkMindState):
                     preset=preset,
                     blackboard_rounds=blackboard_rounds,
                     priority=priority,
+                    judge_extra_body=body.get("judge_extra_body"),
                 )
                 comp_tokens = len(state.engine.tok.encode(text, add_special_tokens=False))
                 prompt_tokens = len(format_chat_with_boundary(state.engine.tok, state.profile, messages, enable_think=False)[0])
@@ -1347,6 +1361,29 @@ def make_handler(state: ForkMindState):
     return Handler
 
 
+def check_council_extra_bodies(body: dict) -> None:
+    """Reject a bad `judge_extra_body` / `peers[].extra_body` before any model is asked."""
+    from rescue import validate_extra_body
+
+    validate_extra_body(body.get("judge_extra_body"))
+    for spec in body.get("peers") or []:
+        validate_extra_body(spec.get("extra_body"))
+
+
+def apply_mlx_memory_limit(limit_gb: Optional[float]) -> Optional[int]:
+    """Cap MLX memory for this process. Returns the buffer-cache cap in bytes, or None when no limit is asked for."""
+    if limit_gb is None:
+        return None
+    if not limit_gb >= 1.0:
+        raise SystemExit(f"--mlx-memory-limit-gb must be at least 1, got {limit_gb}")
+    if mx is None:
+        raise SystemExit("--mlx-memory-limit-gb needs mlx, which could not be imported")
+    gib = 1024**3
+    mx.set_memory_limit(int(limit_gb * gib))
+    mx.set_wired_limit(int((limit_gb - 0.5) * gib))
+    return gib // 4
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="ForkMind v1.0 OpenAI-Compatible Monolithic MLX Inference Server")
     ap.add_argument("--host", default="127.0.0.1")
@@ -1365,6 +1402,11 @@ def main() -> None:
     ap.add_argument("--council-judge-model", default=None, help="Optional dedicated Judge model ID for forkmind-council")
     ap.add_argument("--swarm-url", default=None, help="Optional collaborative swarm peer URL (e.g. SmolSwarm-9B on llama-server --parallel 4)")
     ap.add_argument("--swarm-model", default=None, help="Optional swarm peer model ID")
+    for name in ("peer", "council-judge", "swarm"):
+        ap.add_argument(
+            f"--{name}-extra-body", type=json.loads, default=None, metavar="JSON",
+            help=f"Extra JSON fields sent with every --{name}-url request, e.g. '{{\"chat_template_kwargs\": {{\"enable_thinking\": false}}}}'",
+        )
     ap.add_argument("--search-url", default=None, help="Optional local SearXNG URL for Tier-1.5 live web search rescue")
     ap.add_argument("--cache-dir", default=None, help="Optional SSD directory for persistent Prefix KV Cache across restarts")
     ap.add_argument("--memory-dir", default=None, help="Directory for persistent MemT episodic memory & Sleep consolidated cards")
@@ -1372,6 +1414,7 @@ def main() -> None:
     ap.add_argument("--embed-model", default=None, help="Optional local embedding model path for /v1/embeddings")
     ap.add_argument("--max-batch-size", type=int, default=12, help="Max concurrent GPU batch size (Continuous Batching)")
     ap.add_argument("--knowledge-dir", default=None)
+    ap.add_argument("--mlx-memory-limit-gb", type=float, default=None, help="Optional cap on MLX memory for this process (for 16 GB Macs)")
     ap.add_argument(
         "--backend-url",
         default=os.environ.get("FORKMIND_BACKEND_URL"),
@@ -1388,6 +1431,7 @@ def main() -> None:
         help="Optional Bearer API key for the external backend",
     )
     args = ap.parse_args()
+    mlx_cache_cap = apply_mlx_memory_limit(args.mlx_memory_limit_gb)
 
     # Smart defaults when running the bundled Glimmer 1.5 path without overriding flags
     adapter = args.adapter_path
@@ -1429,8 +1473,12 @@ def main() -> None:
         search_url=args.search_url, cache_dir=args.cache_dir, memory_dir=args.memory_dir, kv_bits=args.kv_bits,
         embed_model=args.embed_model,
         served_model_name=args.served_model_name, max_batch_size=args.max_batch_size,
+        peer_extra_body=args.peer_extra_body, council_judge_extra_body=args.council_judge_extra_body,
+        swarm_extra_body=args.swarm_extra_body,
         backend_url=args.backend_url, backend_model=args.backend_model, backend_api_key=args.backend_api_key,
     )
+    if mlx_cache_cap is not None:  # the engine sets its own, larger cache limit while loading
+        mx.set_cache_limit(mlx_cache_cap)
     if state.backend is not None:
         print(
             f"[ForkMind v2.0] External Backend Ready | Served={state.served_model_name} "

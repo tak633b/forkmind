@@ -21,6 +21,10 @@ import urllib.request
 from pathlib import Path
 from typing import Optional
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from bcb_grading import eval_bcb_code  # noqa: E402,F401  (re-exported for the other benchmark scripts)
+from bcb_relaxed import eval_relaxed  # noqa: E402
+
 ROOT = Path(__file__).resolve().parent.parent
 ARC_PATH = ROOT / "benchmarks" / "arc_eval_20.json"
 BCB_PATH = ROOT / "benchmarks" / "bcb_hard_20.json"
@@ -122,30 +126,6 @@ print(json.dumps({'exact': exact, 'n': len(TRAIN), 'pix': sum(pix_accs)/max(len(
         return 0, len(task["train"]), 0.0, None, "TimeoutError"
     except Exception as e:
         return 0, len(task["train"]), 0.0, None, str(e)
-    finally:
-        try:
-            os.unlink(path)
-        except Exception:
-            pass
-
-
-def eval_bcb_code(code: str, test_code: str) -> tuple[bool, str]:
-    if not code.strip():
-        return False, "EmptyCode"
-    full = code + "\n\n" + test_code + "\n\nif __name__ == '__main__':\n    unittest.main()\n"
-    with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as tf:
-        tf.write(full)
-        path = tf.name
-    try:
-        p = subprocess.run([sys.executable, path], capture_output=True, text=True, timeout=8.0)
-        if p.returncode == 0:
-            return True, "OK"
-        lines = (p.stderr or p.stdout).strip().splitlines()
-        return False, lines[-1] if lines else f"exit {p.returncode}"
-    except subprocess.TimeoutExpired:
-        return False, "TimeoutError"
-    except Exception as e:
-        return False, str(e)
     finally:
         try:
             os.unlink(path)
@@ -313,11 +293,14 @@ def run_arc_arm(label: str, fn, tasks: list[dict], repair_fn=None) -> dict:
     return res
 
 
-def run_bcb_arm(label: str, fn, tasks: list[dict]) -> dict:
+def run_bcb_arm(label: str, fn, tasks: list[dict], relaxed: bool = False) -> dict:
+    """`bcb_hits` is always the official score; `relaxed` adds the separate `bcb_relaxed_hits`."""
     print(f"\n=== [BigCodeBench-Hard / 20] {label} ===", flush=True)
     hits = 0
+    relaxed_hits = 0
     dts = []
     for idx, row in enumerate(tasks):
+        note = ""
         prompt = (
             row["instruct_prompt"]
             + "\n\nReturn ONLY a single self-contained ```python ... ``` code block implementing the requested function with all required imports."
@@ -326,12 +309,16 @@ def run_bcb_arm(label: str, fn, tasks: list[dict]) -> dict:
             dt, text = fn(prompt)
             code = extract_python_code(text)
             ok, err = eval_bcb_code(code, row["test"])
+            if relaxed:
+                relaxed_ok, _ = eval_relaxed(row["task_id"], code, row["test"], (ok, err))
+                relaxed_hits += int(relaxed_ok)
+                note = f" | relaxed: {'PASS' if relaxed_ok else 'FAIL'}"
         except Exception as e:
             dt, ok, err = 0.0, False, str(e)
         hits += int(ok)
         dts.append(dt)
         print(
-            f"  [{idx+1:2d}/20 {row['task_id']:17s}] {dt:5.2f}s | {'PASS' if ok else 'FAIL'} ({err[:45]})",
+            f"  [{idx+1:2d}/20 {row['task_id']:17s}] {dt:5.2f}s | {'PASS' if ok else 'FAIL'} ({err[:45]}){note}",
             flush=True,
         )
     res = {
@@ -344,6 +331,9 @@ def run_bcb_arm(label: str, fn, tasks: list[dict]) -> dict:
         f"-> {label} BigCodeBench-Hard: {hits}/20 ({hits*5}%) | avg={res['bcb_avg_sec']}s | max={res['bcb_max_sec']}s",
         flush=True,
     )
+    if relaxed:
+        res["bcb_relaxed_hits"] = relaxed_hits
+        print(f"   relaxed grading (reference only, see docs/bcb-relaxed-grading.md): {relaxed_hits}/20", flush=True)
     return res
 
 
@@ -351,6 +341,7 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--mode", choices=["local", "cloud", "all"], required=True)
     ap.add_argument("--out", required=True)
+    ap.add_argument("--relaxed", action="store_true", help="Add a separate relaxed BigCodeBench column, for reference only")
     args = ap.parse_args()
 
     arc_tasks = json.loads(ARC_PATH.read_text(encoding="utf-8"))
@@ -388,7 +379,7 @@ def main() -> None:
     summary = []
     for label, fn, repair_fn in arms:
         arc_r = run_arc_arm(label, fn, arc_tasks, repair_fn=repair_fn)
-        bcb_r = run_bcb_arm(label, fn, bcb_tasks)
+        bcb_r = run_bcb_arm(label, fn, bcb_tasks, relaxed=args.relaxed)
         merged = {**arc_r, **bcb_r}
         summary.append(merged)
         Path(args.out).write_text(json.dumps(summary, indent=2), encoding="utf-8")

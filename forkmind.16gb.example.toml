@@ -1,0 +1,29 @@
+# ForkMind `lite` swarm for 16 GB Macs (measured on an M5 with 16 GB, see docs/m5-16gb/results.md)
+# Same models as the `lite` profile in forkmind.example.toml, with smaller contexts and caches.
+# With these settings the 20 BigCodeBench-Hard tasks finished at about 13.0 GiB in total.
+#
+# 1. Copy this file to `forkmind.16gb.toml` and fill in your local model paths.
+# 2. python cli.py up   --profile lite --config forkmind.16gb.toml
+#    python cli.py down
+# 3. Call `forkmind-council` with `"preset": "lite"`.
+
+[profiles]
+lite = ["neutrino2", "smolswarm9b", "forkmind"]
+
+[[nodes]]
+name = "neutrino2"
+role = "4.84GB Council Judge"
+health_url = "http://127.0.0.1:18942/v1/models"
+cmd = "fermion serve neutrino-2 --host 127.0.0.1 --port 18942 --ctx 16384"
+
+[[nodes]]
+name = "smolswarm9b"
+role = "9B Swarm (Q4_K_M)"
+health_url = "http://127.0.0.1:18943/health"
+cmd = "llama-server -m /path/to/SmolSwarm-9B-Q4_K_M.gguf --host 127.0.0.1 --port 18943 --parallel 2 -c 16384 -ngl 99 --cache-ram 0 --reasoning-budget 0"
+
+[[nodes]]
+name = "forkmind"
+role = "Council server (small core model)"
+health_url = "http://127.0.0.1:18940/health"
+cmd = "python server.py --host 127.0.0.1 --port 18940 --model-dir /path/to/Qwen3-0.6B-4bit --no-draft --no-engram --mlx-memory-limit-gb 1.5 --cache-dir ./kv_cache_disk --memory-dir ./memory_store --council-judge-url http://127.0.0.1:18942/v1 --council-judge-model neutrino-2 --swarm-url http://127.0.0.1:18943/v1 --swarm-model smolswarm-9b"

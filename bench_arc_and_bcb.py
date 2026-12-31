@@ -13,15 +13,20 @@ import subprocess
 import sys
 import tempfile
 import time
+from pathlib import Path
 from typing import Optional
 
-sys.path.insert(0, "/Users/tak633b/projects/forkmind")
+ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT))
 from engine import ForkMindEngine  # noqa: E402
 from harness import ForkMindHarness, extract_python_code, run_python_sandbox  # noqa: E402
 
-ARC_PATH = "/Users/tak633b/projects/forkmind/benchmarks/arc_eval_20.json"
-BCB_PATH = "/Users/tak633b/projects/forkmind/benchmarks/bcb_hard_20.json"
-OUT_JSON = "/Users/tak633b/projects/forkmind/forkmind_arc_bcb_results.json"
+sys.path.insert(0, str(ROOT / "benchmarks"))
+from bcb_grading import eval_bcb_code  # noqa: E402,F401  (re-exported for bench_bcb_cross_model.py)
+
+ARC_PATH = str(ROOT / "benchmarks" / "arc_eval_20.json")
+BCB_PATH = str(ROOT / "benchmarks" / "bcb_hard_20.json")
+OUT_JSON = str(ROOT / "forkmind_arc_bcb_results.json")
 
 
 # ---------------- ARC-AGI Helpers ----------------
@@ -215,31 +220,6 @@ def run_arc_benchmark(eng: ForkMindEngine, harness: ForkMindHarness) -> dict:
 
 
 # ---------------- BigCodeBench-Hard Helpers ----------------
-
-def eval_bcb_code(code: str, test_code: str) -> tuple[bool, str]:
-    """Run official BigCodeBench unittest suite in isolated subprocess."""
-    if not code.strip():
-        return False, "EmptyCode"
-    full = code + "\n\n" + test_code + "\n\nif __name__ == '__main__':\n    unittest.main()\n"
-    with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as tf:
-        tf.write(full)
-        path = tf.name
-    try:
-        p = subprocess.run([sys.executable, path], capture_output=True, text=True, timeout=8.0)
-        if p.returncode == 0:
-            return True, "OK"
-        lines = (p.stderr or p.stdout).strip().splitlines()
-        return False, lines[-1] if lines else f"exit {p.returncode}"
-    except subprocess.TimeoutExpired:
-        return False, "TimeoutError"
-    except Exception as e:
-        return False, str(e)
-    finally:
-        try:
-            os.unlink(path)
-        except Exception:
-            pass
-
 
 def run_bcb_benchmark(eng: ForkMindEngine, harness: ForkMindHarness) -> dict:
     tasks = json.load(open(BCB_PATH))

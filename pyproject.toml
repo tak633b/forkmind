@@ -17,28 +17,48 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0"]
+# Needed to grade the BigCodeBench-Hard tasks (benchmarks/)
+bench = [
+    "beautifulsoup4>=4.12",
+    "faker>=20.0",
+    "legacy-cgi>=2.6; python_version >= '3.13'",
+    "pandas>=2.0",
+    "psutil>=5.9",
+    "requests>=2.31",
+]
 
 [project.scripts]
 forkmind = "cli:main"
 
 [tool.setuptools]
+packages = ["omlx_kernels"]
 py-modules = [
+    "backend_proxy",
     "batcher",
+    "brain_vault",
     "cli",
     "compat_api",
     "council",
     "dashboard",
+    "dflash_mlx",
     "embeddings",
     "engine",
     "engram",
     "fleet",
+    "gradient_memory",
     "harness",
+    "memory_safety",
     "memory_sleep",
+    "ontology_sqlite",
+    "pend_verifier",
     "profiles",
     "rescue",
     "server",
     "shared_prefix",
+    "skill_store",
+    "sleep_controller",
     "structured",
+    "think_check",
     "udr",
     "vision",
 ]

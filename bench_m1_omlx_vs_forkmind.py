@@ -7,8 +7,8 @@ import time
 import urllib.request
 from pathlib import Path
 
-MODEL_DIR = "/Users/tak633b/.omlx/models/PokeBench/Muse-Glimmer-1.5-30B-oQe-9.2G-MLX"
-DRAFT_DIR = "/Users/tak633b/models/glimmer-drafters/ja-dflash2-v2-mlx-4bit"
+MODEL_DIR = str(Path.home() / ".omlx/models/PokeBench/Muse-Glimmer-1.5-30B-oQe-9.2G-MLX")
+DRAFT_DIR = str(Path.home() / "models/glimmer-drafters/ja-dflash2-v2-mlx-4bit")
 
 # Shared ~1,600-token realistic stable system prompt
 STABLE_SYS = (
@@ -58,7 +58,7 @@ def naive_keyword_top3(query: str) -> str:
 
 def run_omlx_suite():
     print("\n================ [PART A] oMLX 0.8.9 BASELINE (M1 Max) ================")
-    s = json.load(open("/Users/tak633b/.omlx/settings.json"))
+    s = json.load(open(Path.home() / ".omlx/settings.json"))
     port = s.get("server", {}).get("port", 8000)
     key = s.get("auth", {}).get("api_key") or s.get("server", {}).get("api_key") or ""
     headers = {"Content-Type": "application/json"}

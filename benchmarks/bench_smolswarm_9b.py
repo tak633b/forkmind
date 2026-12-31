@@ -176,7 +176,7 @@ def main() -> None:
     out["arc_team4"] = {"hits": arc_hits, "avg_sec": round(sum(arc_dts) / len(arc_dts), 2), "passed": arc_passed}
     print(f"-> ARC-AGI-1 Team@4: {arc_hits}/20 ({arc_hits*5}%) | avg={out['arc_team4']['avg_sec']}s | passed={arc_passed}", flush=True)
 
-    Path("/Users/tak633b/.gemini/antigravity-cli/brain/6acb5a45-dadd-4707-9afe-9776dcab4422/scratch/smolswarm_9b_results.json").write_text(
+    (Path(__file__).resolve().parent / "smolswarm_9b_results.json").write_text(
         json.dumps(out, indent=2), encoding="utf-8"
     )
     print("\n================ SMOLSWARM-9B FINAL SUMMARY ================", flush=True)

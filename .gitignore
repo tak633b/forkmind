@@ -18,4 +18,5 @@ kv_cache_disk/
 memory_store/
 logs/
 forkmind.toml
+forkmind.16gb.toml
 .forkmind_fleet.pids.json

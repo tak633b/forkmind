@@ -56,6 +56,7 @@ _Static_assert(_Alignof(PhotonPlan) == 4, "PhotonPlan alignment mismatch");
 extern PendResult forkmind_pend_verify(const int32_t *draft_ids_ptr, size_t draft_ids_len, const int32_t *top1_ids_ptr, size_t top1_ids_len, const float *r_vals_ptr, size_t r_vals_len, const float *c_vals_ptr, size_t c_vals_len, float tau_r, float z0, float lambda_z, float tau_d, int32_t w_max);
 extern PhotonPlan forkmind_photon_plan(uint32_t total_tokens, uint32_t hot_window, uint32_t available_kv_mb, uint32_t kv_bytes_per_token);
 extern uint32_t forkmind_sleep_step(uint32_t state, uint32_t idle_secs, uint32_t user_active, uint32_t pending_episodes);
+extern uint32_t forkmind_truth_guard(uint32_t current_state, uint32_t requested_state, uint32_t origin_is_bg, uint32_t has_evidence);
 
 /* Embedding runtime: a foreign thread registers its exit hook (its arena is adopted
    by its first allocation), and every refused call leaves a zero sentinel plus this

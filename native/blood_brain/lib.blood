@@ -304,6 +304,37 @@ test "photon_compresses_long_context_for_256_agents" {
     assert(plan.max_concurrent_agents == 256)
 }
 
+/// 6-State Truth Guardrail (0=UNKNOWN, 1=HYPOTHESIS, 2=OBSERVED, 3=VERIFIED,
+/// 4=CONTRADICTED, 5=ARCHIVED) with anti-self-ingestion protection.
+/// Background/sleep-generated facts (`origin_is_bg != 0`) cannot self-promote to VERIFIED (3).
+pub fn truth_guard_core(current_state: u32, requested_state: u32, origin_is_bg: u32, has_evidence: u32) -> u32 {
+    if current_state == 4 && requested_state == 3 && has_evidence == 0 {
+        return 4
+    }
+    if origin_is_bg != 0 && requested_state == 3 {
+        return 1
+    }
+    if requested_state == 3 && has_evidence == 0 {
+        return 2
+    }
+    if requested_state > 5 {
+        return current_state
+    }
+    requested_state
+}
+
+@export("forkmind_truth_guard")
+pub fn forkmind_truth_guard(current_state: u32, requested_state: u32, origin_is_bg: u32, has_evidence: u32) -> u32 {
+    truth_guard_core(current_state, requested_state, origin_is_bg, has_evidence)
+}
+
+test "truth_guard_blocks_background_self_verification" {
+    assert(truth_guard_core(1, 3, 1, 1) == 1)
+    assert(truth_guard_core(1, 3, 0, 0) == 2)
+    assert(truth_guard_core(1, 3, 0, 1) == 3)
+    assert(truth_guard_core(4, 3, 0, 0) == 4)
+}
+
 test "sleep_controller_preempts_immediately" {
     assert(sleep_step_core(0, 45, 0, 3) == 1)
     assert(sleep_step_core(1, 90, 0, 3) == 2)

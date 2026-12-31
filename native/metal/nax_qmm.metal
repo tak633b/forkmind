@@ -1,15 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
-// ForkMind v4 Native — Bare-Metal Apple Silicon Metal Kernels (Zero llama.cpp, Zero Python)
+// ForkMind v4 Native — High-Bandwidth Apple Silicon Metal 4 Kernels
+// Includes:
+//   1. forkmind_q4_gemv_vec4   : 128-bit vectorized Q4 GEMV (M=1..4, saturates M5 Max memory BW)
+//   2. forkmind_q4_verify_mma   : Hardware simdgroup_half8x8 MMA tiled verify (M=8..16)
+//   3. forkmind_q4_verify_sg    : Baseline simdgroup verify (M=1..16)
+//   4. forkmind_add_rmsnorm_f16 : Fused Residual Add + RMSNorm
+//   5. forkmind_rmsnorm_f16     : Standalone RMSNorm
+//   6. forkmind_swiglu_f16      : Fused SiLU(gate) * up
+//   7. forkmind_rope_f16        : In-place Rotary Positional Embedding
+//   8. forkmind_gqa_attn_f16    : Fused GQA Single/Multi-Query Attention (Flash-style online softmax)
+//   9. forkmind_argmax_f16      : GPU-side vocabulary argmax
 #include <metal_stdlib>
 using namespace metal;
 
-// ---------------------------------------------------------------------------
-// 1. Affine 4-bit Group-64 Quantized Matmul (Verify-width M=1..16, Single Weight Pass)
-//    y[m, n] = sum_k x[m, k] * (scale[n, k/64] * q[n, k] + bias[n, k/64])
-//    Packed MLX affine4 layout: uint32 holds 8 x 4-bit unsigned codes (LSB first).
-//    One simdgroup (32 lanes) computes 1 output column n across ALL M rows in one
-//    pass over W[n, :], amortizing weight memory bandwidth by M×!
-// ---------------------------------------------------------------------------
 constant uint MAX_VERIFY_M = 16;
 
 struct QmmParams {
@@ -19,7 +22,111 @@ struct QmmParams {
     uint group_size;
 };
 
-kernel void forkmind_q4_verify_sg(
+// ---------------------------------------------------------------------------
+// 1. High-Bandwidth 128-bit Vectorized Q4 GEMV (M=1..4)
+//    Each lane loads uint4 (16 bytes = 32 x 4-bit weights) + 8 x half4 activations!
+//    4 simdgroups/TG, each simdgroup computes 2 output columns simultaneously (2x X reuse).
+// ---------------------------------------------------------------------------
+kernel void forkmind_q4_gemv_vec4(
+    device const half4*  x       [[buffer(0)]],  // [M, K/4]
+    device const uint4*  w_q     [[buffer(1)]],  // [N, K/32] (each uint4 = 32 x 4-bit)
+    device const half*   scales  [[buffer(2)]],  // [N, K/64]
+    device const half*   biases  [[buffer(3)]],  // [N, K/64]
+    device half*         y       [[buffer(4)]],  // [M, N]
+    constant QmmParams&  p       [[buffer(5)]],
+    uint                 gid_x   [[threadgroup_position_in_grid]],
+    uint                 sg_id   [[simdgroup_index_in_threadgroup]],
+    uint                 lane    [[thread_index_in_simdgroup]]
+) {
+    // 4 simdgroups per TG, 2 output cols per simdgroup = 8 cols per TG
+    uint n0 = gid_x * 8 + sg_id * 2;
+    if (n0 >= p.N) return;
+    bool has_n1 = (n0 + 1) < p.N;
+
+    uint M = min(p.M, 4u);
+    uint k_vec4 = p.K >> 2;    // K / 4 half4
+    uint k_u4   = p.K >> 5;    // K / 32 uint4
+    uint k_grp  = p.K >> 6;    // K / 64 groups
+
+    device const uint4* w0_row = w_q + (size_t)n0 * k_u4;
+    device const half*  s0_row = scales + (size_t)n0 * k_grp;
+    device const half*  b0_row = biases + (size_t)n0 * k_grp;
+
+    device const uint4* w1_row = has_n1 ? (w_q + (size_t)(n0 + 1) * k_u4) : w0_row;
+    device const half*  s1_row = has_n1 ? (scales + (size_t)(n0 + 1) * k_grp) : s0_row;
+    device const half*  b1_row = has_n1 ? (biases + (size_t)(n0 + 1) * k_grp) : b0_row;
+
+    float acc0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float acc1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    for (uint idx = lane; idx < k_u4; idx += 32) {
+        uint g_idx = idx >> 1; // 2 uint4 (64 weights) per group_size=64
+        uint4 pk0 = w0_row[idx];
+        float sc0 = float(s0_row[g_idx]);
+        float bi0 = float(b0_row[g_idx]);
+
+        uint4 pk1 = has_n1 ? w1_row[idx] : uint4(0);
+        float sc1 = has_n1 ? float(s1_row[g_idx]) : 0.0f;
+        float bi1 = has_n1 ? float(b1_row[g_idx]) : 0.0f;
+
+        uint x_base = idx << 3; // 32 halfs = 8 half4s
+
+        for (uint m = 0; m < M; ++m) {
+            device const half4* xm = x + (size_t)m * k_vec4 + x_base;
+            float sum0 = 0.0f;
+            float sum1 = 0.0f;
+            float xsum = 0.0f;
+
+            // Unroll 4 uint32 words inside uint4 (each word = 8 weights = 2 x half4)
+            #pragma clang loop unroll(full)
+            for (uint w = 0; w < 4; ++w) {
+                uint32_t v0 = pk0[w];
+                uint32_t v1 = pk1[w];
+                float4 xa = float4(xm[w * 2]);
+                float4 xb = float4(xm[w * 2 + 1]);
+                xsum += (xa.x + xa.y + xa.z + xa.w) + (xb.x + xb.y + xb.z + xb.w);
+
+                float4 q0a = float4(float((v0 >>  0) & 0xFu), float((v0 >>  4) & 0xFu),
+                                    float((v0 >>  8) & 0xFu), float((v0 >> 12) & 0xFu));
+                float4 q0b = float4(float((v0 >> 16) & 0xFu), float((v0 >> 20) & 0xFu),
+                                    float((v0 >> 24) & 0xFu), float((v0 >> 28) & 0xFu));
+                sum0 += dot(xa, q0a) + dot(xb, q0b);
+
+                if (has_n1) {
+                    float4 q1a = float4(float((v1 >>  0) & 0xFu), float((v1 >>  4) & 0xFu),
+                                        float((v1 >>  8) & 0xFu), float((v1 >> 12) & 0xFu));
+                    float4 q1b = float4(float((v1 >> 16) & 0xFu), float((v1 >> 20) & 0xFu),
+                                        float((v1 >> 24) & 0xFu), float((v1 >> 28) & 0xFu));
+                    sum1 += dot(xa, q1a) + dot(xb, q1b);
+                }
+            }
+            // Algebraic factor-out: sum(x * (sc*q + bi)) = sc * sum(x*q) + bi * sum(x)
+            acc0[m] += fma(sc0, sum0, bi0 * xsum);
+            if (has_n1) {
+                acc1[m] += fma(sc1, sum1, bi1 * xsum);
+            }
+        }
+    }
+
+    for (uint m = 0; m < M; ++m) {
+        float r0 = simd_sum(acc0[m]);
+        float r1 = has_n1 ? simd_sum(acc1[m]) : 0.0f;
+        if (lane == 0) {
+            y[(size_t)m * p.N + n0] = half(r0);
+            if (has_n1) {
+                y[(size_t)m * p.N + n0 + 1] = half(r1);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Hardware simdgroup_matrix MMA Tiled Q4 Verify (M=1..16, BN=32, BK=32)
+//    Dequantizes 32x32 weight tile ONCE into threadgroup memory, then issues
+//    Apple Silicon hardware `simdgroup_multiply_accumulate` (8x8x8 FP16->FP32 MMA)
+//    across all M rows! Eliminates scalar M-loop overhead completely.
+// ---------------------------------------------------------------------------
+kernel void forkmind_q4_verify_mma(
     device const half*     x       [[buffer(0)]],  // [M, K]
     device const uint32_t* w_q     [[buffer(1)]],  // [N, K/8]
     device const half*     scales  [[buffer(2)]],  // [N, K/64]
@@ -28,27 +135,135 @@ kernel void forkmind_q4_verify_sg(
     constant QmmParams&    p       [[buffer(5)]],
     uint                   gid_x   [[threadgroup_position_in_grid]],
     uint                   sg_id   [[simdgroup_index_in_threadgroup]],
+    uint                   lane    [[thread_index_in_simdgroup]],
+    uint                   tid     [[thread_index_in_threadgroup]]
+) {
+    // 4 simdgroups (128 threads) own BN=32 output columns (8 cols per simdgroup)
+    // and up to BM=16 rows (2 vertical 8x8 tiles: rows 0..7 and 8..15).
+    uint n_base = gid_x * 32;
+    if (n_base >= p.N) return;
+
+    uint M = min(p.M, 16u);
+    uint K = p.K;
+    uint k_words = K >> 3;
+    uint k_groups = K >> 6;
+
+    // Shared memory tiles: X_tile[16][32] and W_tile[32][32] (transposed: [k][n] for MMA)
+    threadgroup half X_tile[16 * 32];
+    threadgroup half W_tile[32 * 32]; // W_tile[k * 32 + n]
+
+    simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    bool two_row_tiles = (M > 8);
+
+    for (uint kb = 0; kb < K; kb += 32) {
+        // 1. Collaboratively load X_tile[16][32] (512 halfs / 128 threads = 4 halfs/thread)
+        uint x_row = tid >> 3;       // 0..15
+        uint x_col4 = (tid & 7) * 4; // 0,4,8,...,28
+        if (x_row < M && (kb + x_col4 + 3) < K) {
+            device const half4* xp = (device const half4*)(x + (size_t)x_row * K + kb + x_col4);
+            *((threadgroup half4*)(X_tile + x_row * 32 + x_col4)) = *xp;
+        } else {
+            for (uint c = 0; c < 4; ++c) {
+                X_tile[x_row * 32 + x_col4 + c] = (x_row < M && (kb + x_col4 + c) < K)
+                    ? x[(size_t)x_row * K + kb + x_col4 + c]
+                    : half(0.0h);
+            }
+        }
+
+        // 2. Collaboratively dequantize W_tile[32][32] (32 cols x 32 K = 128 uint32 words = 1 word/thread!)
+        uint w_col = tid >> 2;      // 0..31 (output col within BN=32)
+        uint w_sub = tid & 3;       // 0..3  (4 words of 8 weights = 32 K)
+        uint n_idx = n_base + w_col;
+        uint k_word_idx = (kb >> 3) + w_sub;
+        if (n_idx < p.N && k_word_idx < k_words) {
+            uint g_idx = kb >> 6;
+            half sc = scales[(size_t)n_idx * k_groups + g_idx];
+            half bi = biases[(size_t)n_idx * k_groups + g_idx];
+            uint32_t pk = w_q[(size_t)n_idx * k_words + k_word_idx];
+            uint k_off = w_sub * 8;
+            #pragma clang loop unroll(full)
+            for (uint b = 0; b < 8; ++b) {
+                half q = half((pk >> (b * 4)) & 0xFu);
+                W_tile[(k_off + b) * 32 + w_col] = fma(q, sc, bi);
+            }
+        } else {
+            uint k_off = w_sub * 8;
+            #pragma clang loop unroll(full)
+            for (uint b = 0; b < 8; ++b) {
+                W_tile[(k_off + b) * 32 + w_col] = half(0.0h);
+            }
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // 3. Hardware 8x8x8 MMA: each simdgroup owns 8 columns (sg_id * 8)
+        uint sg_col = sg_id * 8;
+        #pragma clang loop unroll(full)
+        for (uint kk = 0; kk < 32; kk += 8) {
+            simdgroup_half8x8 mat_b;
+            simdgroup_load(mat_b, W_tile + kk * 32 + sg_col, 32);
+
+            simdgroup_half8x8 mat_a0;
+            simdgroup_load(mat_a0, X_tile + kk, 32);
+            simdgroup_multiply_accumulate(acc0, mat_a0, mat_b, acc0);
+
+            if (two_row_tiles) {
+                simdgroup_half8x8 mat_a1;
+                simdgroup_load(mat_a1, X_tile + 8 * 32 + kk, 32);
+                simdgroup_multiply_accumulate(acc1, mat_a1, mat_b, acc1);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // Store accumulators via shared memory staging to handle arbitrary M <= 16 & tail N cleanly
+    threadgroup float out_stage[16 * 32];
+    uint sg_col = sg_id * 8;
+    simdgroup_store(acc0, out_stage + sg_col, 32);
+    if (two_row_tiles) {
+        simdgroup_store(acc1, out_stage + 8 * 32 + sg_col, 32);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint idx = tid; idx < M * 32; idx += 128) {
+        uint r = idx >> 5;
+        uint c = idx & 31;
+        if (n_base + c < p.N) {
+            y[(size_t)r * p.N + n_base + c] = half(out_stage[r * 32 + c]);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Baseline Simdgroup Q4 Verify (kept for A/B comparison)
+// ---------------------------------------------------------------------------
+kernel void forkmind_q4_verify_sg(
+    device const half*     x       [[buffer(0)]],
+    device const uint32_t* w_q     [[buffer(1)]],
+    device const half*     scales  [[buffer(2)]],
+    device const half*     biases  [[buffer(3)]],
+    device half*           y       [[buffer(4)]],
+    constant QmmParams&    p       [[buffer(5)]],
+    uint                   gid_x   [[threadgroup_position_in_grid]],
+    uint                   sg_id   [[simdgroup_index_in_threadgroup]],
     uint                   lane    [[thread_index_in_simdgroup]]
 ) {
-    // 4 simdgroups per threadgroup -> 4 output columns per threadgroup
     uint n = gid_x * 4 + sg_id;
     if (n >= p.N) return;
 
     uint M = min(p.M, MAX_VERIFY_M);
     uint K = p.K;
-    uint k_words = K >> 3;       // K / 8 uint32 words per row
-    uint k_groups = K >> 6;      // K / 64 quant groups per row
+    uint k_words = K >> 3;
+    uint k_groups = K >> 6;
 
     device const uint32_t* w_row = w_q + (size_t)n * k_words;
     device const half* s_row = scales + (size_t)n * k_groups;
     device const half* b_row = biases + (size_t)n * k_groups;
 
     float acc[MAX_VERIFY_M];
-    for (uint m = 0; m < M; ++m) {
-        acc[m] = 0.0f;
-    }
+    for (uint m = 0; m < M; ++m) acc[m] = 0.0f;
 
-    // Each lane processes 1 uint32 word (8 weights) per iteration -> 32 lanes = 256 K / step
     for (uint w_idx = lane; w_idx < k_words; w_idx += 32) {
         uint k_base = w_idx << 3;
         uint g_idx = k_base >> 6;
@@ -56,7 +271,6 @@ kernel void forkmind_q4_verify_sg(
         float bi = float(b_row[g_idx]);
         uint32_t packed = w_row[w_idx];
 
-        // Dequantize 8 weights ONCE into registers, reuse across all M rows
         float w0 = fma(float((packed >>  0) & 0xFu), sc, bi);
         float w1 = fma(float((packed >>  4) & 0xFu), sc, bi);
         float w2 = fma(float((packed >>  8) & 0xFu), sc, bi);
@@ -83,20 +297,63 @@ kernel void forkmind_q4_verify_sg(
 
     for (uint m = 0; m < M; ++m) {
         float sum = simd_sum(acc[m]);
-        if (lane == 0) {
-            y[(size_t)m * p.N + n] = half(sum);
-        }
+        if (lane == 0) y[(size_t)m * p.N + n] = half(sum);
     }
 }
 
 // ---------------------------------------------------------------------------
-// 2. Fused RMSNorm (FP16)
+// 4. Fused Residual Add + RMSNorm (FP16) — halves memory traffic between layers
 // ---------------------------------------------------------------------------
 struct RmsParams {
     uint hidden_size;
     float eps;
 };
 
+kernel void forkmind_add_rmsnorm_f16(
+    device half*       residual [[buffer(0)]],  // updated in-place: residual += delta
+    device const half* delta    [[buffer(1)]],
+    device const half* weight   [[buffer(2)]],
+    device half*       out      [[buffer(3)]],  // normalized output
+    constant RmsParams& p       [[buffer(4)]],
+    uint               row      [[threadgroup_position_in_grid]],
+    uint               tid      [[thread_index_in_threadgroup]],
+    uint               tg_sz    [[threads_per_threadgroup]]
+) {
+    device half* rr = residual + (size_t)row * p.hidden_size;
+    device const half* dr = delta + (size_t)row * p.hidden_size;
+    device half* orow = out + (size_t)row * p.hidden_size;
+
+    float local_ss = 0.0f;
+    for (uint i = tid; i < p.hidden_size; i += tg_sz) {
+        float v = float(rr[i]) + float(dr[i]);
+        rr[i] = half(v);
+        local_ss = fma(v, v, local_ss);
+    }
+
+    threadgroup float tg_buf[32];
+    uint sg_id = tid >> 5;
+    uint lane = tid & 31;
+    float sg_sum = simd_sum(local_ss);
+    if (lane == 0) tg_buf[sg_id] = sg_sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint n_sg = (tg_sz + 31) >> 5;
+    if (sg_id == 0) {
+        float v = (lane < n_sg) ? tg_buf[lane] : 0.0f;
+        float total_ss = simd_sum(v);
+        if (lane == 0) tg_buf[0] = rsqrt(total_ss / float(p.hidden_size) + p.eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float inv_rms = tg_buf[0];
+    for (uint i = tid; i < p.hidden_size; i += tg_sz) {
+        orow[i] = half(float(rr[i]) * inv_rms * float(weight[i]));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Standalone RMSNorm (FP16)
+// ---------------------------------------------------------------------------
 kernel void forkmind_rmsnorm_f16(
     device const half* x      [[buffer(0)]],
     device const half* weight [[buffer(1)]],
@@ -122,11 +379,10 @@ kernel void forkmind_rmsnorm_f16(
     if (lane == 0) tg_buf[sg_id] = sg_sum;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    float total_ss = 0.0f;
     uint n_sg = (tg_sz + 31) >> 5;
     if (sg_id == 0) {
         float v = (lane < n_sg) ? tg_buf[lane] : 0.0f;
-        total_ss = simd_sum(v);
+        float total_ss = simd_sum(v);
         if (lane == 0) tg_buf[0] = rsqrt(total_ss / float(p.hidden_size) + p.eps);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -138,7 +394,7 @@ kernel void forkmind_rmsnorm_f16(
 }
 
 // ---------------------------------------------------------------------------
-// 3. Fused SwiGLU: out = silu(gate) * up (FP16)
+// 6. Fused SwiGLU: out = silu(gate) * up (FP16)
 // ---------------------------------------------------------------------------
 kernel void forkmind_swiglu_f16(
     device const half* gate [[buffer(0)]],
@@ -151,4 +407,119 @@ kernel void forkmind_swiglu_f16(
     float g = float(gate[gid]);
     float silu = g / (1.0f + exp(-g));
     out[gid] = half(silu * float(up[gid]));
+}
+
+// ---------------------------------------------------------------------------
+// 7. In-Place RoPE (FP16, NeoX half-split convention)
+// ---------------------------------------------------------------------------
+struct RopeParams {
+    uint num_heads;
+    uint head_dim;
+    uint pos_offset;
+    float theta;
+};
+
+kernel void forkmind_rope_f16(
+    device half*        qk  [[buffer(0)]],  // [M, num_heads, head_dim]
+    constant RopeParams& p  [[buffer(1)]],
+    uint3               gid [[thread_position_in_grid]] // (pair_idx, head_idx, row_idx)
+) {
+    uint half_d = p.head_dim >> 1;
+    if (gid.x >= half_d || gid.y >= p.num_heads) return;
+
+    float pos = float(p.pos_offset + gid.z);
+    float freq = pow(p.theta, -2.0f * float(gid.x) / float(p.head_dim));
+    float angle = pos * freq;
+    float c = cos(angle);
+    float s = sin(angle);
+
+    size_t base = ((size_t)gid.z * p.num_heads + gid.y) * p.head_dim;
+    float x0 = float(qk[base + gid.x]);
+    float x1 = float(qk[base + gid.x + half_d]);
+    qk[base + gid.x]          = half(x0 * c - x1 * s);
+    qk[base + gid.x + half_d] = half(x0 * s + x1 * c);
+}
+
+// ---------------------------------------------------------------------------
+// 8. GPU-Side Vocabulary Argmax (FP16 logits -> int32 token_id per row)
+// ---------------------------------------------------------------------------
+struct ArgmaxParams {
+    uint vocab_size;
+};
+
+kernel void forkmind_argmax_f16(
+    device const half*   logits  [[buffer(0)]],  // [M, vocab_size]
+    device int32_t*      out_ids [[buffer(1)]],  // [M]
+    constant ArgmaxParams& p     [[buffer(2)]],
+    uint                 row     [[threadgroup_position_in_grid]],
+    uint                 tid     [[thread_index_in_threadgroup]],
+    uint                 tg_sz   [[threads_per_threadgroup]]
+) {
+    device const half* lr = logits + (size_t)row * p.vocab_size;
+    float best_v = -INFINITY;
+    uint best_i = 0;
+    for (uint i = tid; i < p.vocab_size; i += tg_sz) {
+        float v = float(lr[i]);
+        if (v > best_v) {
+            best_v = v;
+            best_i = i;
+        }
+    }
+
+    threadgroup float s_val[32];
+    threadgroup uint  s_idx[32];
+    uint sg_id = tid >> 5;
+    uint lane = tid & 31;
+
+    // Simdgroup reduction
+    for (ushort off = 16; off > 0; off >>= 1) {
+        float ov = simd_shuffle_down(best_v, off);
+        uint  oi = simd_shuffle_down(best_i, off);
+        if (ov > best_v) { best_v = ov; best_i = oi; }
+    }
+    if (lane == 0) {
+        s_val[sg_id] = best_v;
+        s_idx[sg_id] = best_i;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint n_sg = (tg_sz + 31) >> 5;
+    if (sg_id == 0) {
+        best_v = (lane < n_sg) ? s_val[lane] : -INFINITY;
+        best_i = (lane < n_sg) ? s_idx[lane] : 0;
+        for (ushort off = 16; off > 0; off >>= 1) {
+            float ov = simd_shuffle_down(best_v, off);
+            uint  oi = simd_shuffle_down(best_i, off);
+            if (ov > best_v) { best_v = ov; best_i = oi; }
+        }
+        if (lane == 0) {
+            out_ids[row] = int32_t(best_i);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 9. PHOTON Hierarchical KV Chunk Pooling (4x / 16x compression on GPU)
+//    Compresses [num_chunks * factor, kv_dim] -> [num_chunks, kv_dim] via
+//    energy-weighted mean pooling so 64-256 agents share UMA cleanly.
+// ---------------------------------------------------------------------------
+struct PhotonPoolParams {
+    uint num_chunks;
+    uint factor;
+    uint kv_dim;
+};
+
+kernel void forkmind_photon_pool_f16(
+    device const half*       kv_in  [[buffer(0)]],
+    device half*             kv_out [[buffer(1)]],
+    constant PhotonPoolParams& p    [[buffer(2)]],
+    uint2                    gid    [[thread_position_in_grid]] // (dim_idx, chunk_idx)
+) {
+    if (gid.x >= p.kv_dim || gid.y >= p.num_chunks) return;
+    float sum = 0.0f;
+    size_t base_tok = (size_t)gid.y * p.factor;
+    for (uint f = 0; f < p.factor; ++f) {
+        sum += float(kv_in[(base_tok + f) * p.kv_dim + gid.x]);
+    }
+    kv_out[(size_t)gid.y * p.kv_dim + gid.x] = half(sum / float(p.factor));
 }

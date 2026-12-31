@@ -57,6 +57,13 @@ unsafe extern "C" {
         user_active: u32,
         pending_episodes: u32,
     ) -> u32;
+
+    pub fn forkmind_truth_guard(
+        current_state: u32,
+        requested_state: u32,
+        origin_is_bg: u32,
+        has_evidence: u32,
+    ) -> u32;
 }
 
 pub fn pend_verify(
@@ -100,4 +107,13 @@ pub fn photon_plan(
 
 pub fn sleep_step(state: u32, idle_secs: u32, user_active: u32, pending_episodes: u32) -> u32 {
     unsafe { forkmind_sleep_step(state, idle_secs, user_active, pending_episodes) }
+}
+
+pub fn truth_guard(
+    current_state: u32,
+    requested_state: u32,
+    origin_is_bg: u32,
+    has_evidence: u32,
+) -> u32 {
+    unsafe { forkmind_truth_guard(current_state, requested_state, origin_is_bg, has_evidence) }
 }

@@ -6,6 +6,7 @@ Package {
             "forkmind_pend_verify",
             "forkmind_photon_plan",
             "forkmind_sleep_step",
+            "forkmind_truth_guard",
         ]
     }
 }

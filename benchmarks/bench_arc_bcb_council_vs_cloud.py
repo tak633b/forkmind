@@ -21,6 +21,9 @@ import urllib.request
 from pathlib import Path
 from typing import Optional
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from bcb_grading import eval_bcb_code  # noqa: E402,F401  (re-exported for the other benchmark scripts)
+
 ROOT = Path(__file__).resolve().parent.parent
 ARC_PATH = ROOT / "benchmarks" / "arc_eval_20.json"
 BCB_PATH = ROOT / "benchmarks" / "bcb_hard_20.json"
@@ -122,30 +125,6 @@ print(json.dumps({'exact': exact, 'n': len(TRAIN), 'pix': sum(pix_accs)/max(len(
         return 0, len(task["train"]), 0.0, None, "TimeoutError"
     except Exception as e:
         return 0, len(task["train"]), 0.0, None, str(e)
-    finally:
-        try:
-            os.unlink(path)
-        except Exception:
-            pass
-
-
-def eval_bcb_code(code: str, test_code: str) -> tuple[bool, str]:
-    if not code.strip():
-        return False, "EmptyCode"
-    full = code + "\n\n" + test_code + "\n\nif __name__ == '__main__':\n    unittest.main()\n"
-    with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as tf:
-        tf.write(full)
-        path = tf.name
-    try:
-        p = subprocess.run([sys.executable, path], capture_output=True, text=True, timeout=8.0)
-        if p.returncode == 0:
-            return True, "OK"
-        lines = (p.stderr or p.stdout).strip().splitlines()
-        return False, lines[-1] if lines else f"exit {p.returncode}"
-    except subprocess.TimeoutExpired:
-        return False, "TimeoutError"
-    except Exception as e:
-        return False, str(e)
     finally:
         try:
             os.unlink(path)

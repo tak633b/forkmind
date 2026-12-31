@@ -130,6 +130,8 @@ class ForkMindState:
         adapter_path: Optional[str],
         knowledge_dir: Optional[str],
         draft_model_dir: Optional[str] = None,
+        draft_block_size: Optional[int] = None,
+        dflash_verify_mode: str = "strict",
         engram_adapter_path: Optional[str] = None,
         peer_url: Optional[str] = None,
         peer_model: Optional[str] = None,
@@ -217,6 +219,8 @@ class ForkMindState:
                 model_dir=model_dir,
                 adapter_path=adapter_path,
                 draft_model_dir=draft_model_dir,
+                draft_block_size=draft_block_size,
+                dflash_verify_mode=dflash_verify_mode,
                 engram_adapter_path=engram_adapter_path,
                 cache_dir=cache_dir,
                 kv_bits=kv_bits,
@@ -1392,6 +1396,8 @@ def main() -> None:
     ap.add_argument("--served-model-name", default=None, help="Custom OpenAI model ID (auto-detected if omitted)")
     ap.add_argument("--adapter-path", default=None, help="Optional LoRA adapter path (auto-fused in memory)")
     ap.add_argument("--draft-model-dir", default=None, help="Optional DFlash-2 draft model directory")
+    ap.add_argument("--draft-block-size", type=int, default=None, help="Optional DFlash-2 draft block size (e.g. 8 or 12)")
+    ap.add_argument("--dflash-verify-mode", default="strict", choices=["strict", "pend"], help="DFlash-2 verification mode (strict or pend)")
     ap.add_argument("--no-draft", action="store_true", help="Disable DFlash-2 speculative decoding")
     ap.add_argument("--engram-adapter", default=None, help="Optional Zero-Copy Engram adapter .safetensors")
     ap.add_argument("--no-engram", action="store_true", help="Disable Zero-Copy Engram")
@@ -1466,7 +1472,10 @@ def main() -> None:
         )
     state = ForkMindState(
         args.model_dir, adapter, args.knowledge_dir,
-        draft_model_dir=draft_dir, engram_adapter_path=engram_path,
+        draft_model_dir=draft_dir,
+        draft_block_size=args.draft_block_size,
+        dflash_verify_mode=args.dflash_verify_mode,
+        engram_adapter_path=engram_path,
         peer_url=args.peer_url, peer_model=args.peer_model, peer_api_key=args.peer_api_key,
         council_judge_url=args.council_judge_url, council_judge_model=args.council_judge_model,
         swarm_url=args.swarm_url, swarm_model=args.swarm_model,

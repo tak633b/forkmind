@@ -55,6 +55,12 @@ except Exception:
     default_gm_layers = None
     resolve_model_components = None
 
+try:
+    from omlx_kernels import apply_verify_kernels, verify_qmm_armed
+except Exception:
+    apply_verify_kernels = None
+    verify_qmm_armed = None
+
 from profiles import detect_model_profile
 
 
@@ -118,6 +124,7 @@ class ForkMindEngine:
         adapter_path: Optional[str] = GLIMMER_LORA,
         draft_model_dir: Optional[str] = None,
         draft_block_size: Optional[int] = None,
+        dflash_adaptive: bool = False,
         engram_adapter_path: Optional[str] = None,
         cache_dir: Optional[str] = None,
         kv_bits: Optional[int] = None,
@@ -156,6 +163,8 @@ class ForkMindEngine:
         # Optional DFlash-2 Speculative Draft Model (auto-skipped if hidden_size mismatches target model)
         self.draft = None
         self.draft_hidden_tail = 128
+        self.dflash_adaptive = bool(dflash_adaptive)
+        self.verify_kernels_active = False
         if draft_model_dir and os.path.isdir(draft_model_dir) and dflash_mlx is not None:
             try:
                 draft_cand = self._load_dflash2(Path(draft_model_dir), block_size=draft_block_size)
@@ -163,6 +172,8 @@ class ForkMindEngine:
                     dflash_mlx._patch_model(self.model, draft_cand.config.target_layer_ids)
                     draft_cand.bind(self.model)
                     self.draft = draft_cand
+                    if apply_verify_kernels is not None:
+                        self.verify_kernels_active = bool(apply_verify_kernels(self.model, self.draft))
             except Exception as _df_err:
                 print(f"[ForkMindEngine] DFlash-2 load skipped: {_df_err}", file=sys.stderr)
                 self.draft = None
@@ -198,6 +209,7 @@ class ForkMindEngine:
             "disk_cache_saves": 0,
             "dflash_cycles": 0,
             "dflash_accepted_tokens": 0,
+            "dflash_bypass_tokens": 0,
         }
         if memory_dir:
             self.init_gradient_memory(memory_dir)
@@ -696,20 +708,71 @@ class ForkMindEngine:
         draft_cache = draft.make_cache()
         hidden = snap.tail_hidden  # [1, L_tail, 5*H]
 
-        # MoE-aware Adaptive Block Size: start at 8 to minimize MoE expert union on casual prose,
-        # rapidly scale up to full block_size (16) on structured JSON / code / high-acceptance runs!
+        # MoE-aware Adaptive Block Size + Adaptive Auto-Bypass:
+        # start at min(8, block_size); if rolling tok/cycle < 2.4 (e.g. open-ended Japanese prose),
+        # temporarily bypass to Solo 1-token decode for 20 tokens, then probe DFlash-2 again!
         cur_bs = min(8, block_size)
         last_H = max(0.0, H_first)
+        recent_emits: list[int] = []
+        solo_cooldown = 0
         n = 1
         while n < max_tokens:
+            if solo_cooldown > 0:
+                # Zero-overhead Solo 1-token decode burst (keeps target hidden states synced!)
+                step_in = mx.array([[gen_ids[-1]]], dtype=mx.int32)
+                if self.engram is not None and self.engram.mode != "off":
+                    alpha_d = self.engram.alpha_for_entropy(last_H)
+                    if alpha_d > 0.0:
+                        self.engram.set_context(list(snap.tail_token_ids) + gen_ids[-8:], alpha=alpha_d, is_decode=True)
+                try:
+                    s_logits = self.model(step_in, cache=cache)[0, -1, :]
+                finally:
+                    if self.engram is not None:
+                        self.engram.clear_context()
+                s_hidden = mx.concatenate(self.model._hidden_states, axis=-1).astype(mx.bfloat16)
+                lg_s = s_logits.astype(mx.float32)
+                lse_s = mx.logsumexp(lg_s)
+                h_s_arr = mx.maximum(lse_s - mx.sum(mx.exp(lg_s - lse_s) * lg_s), 0.0)
+                if temperature <= 1e-5:
+                    nxt_arr = mx.argmax(lg_s)
+                    mx.eval(nxt_arr, h_s_arr, s_hidden)
+                    nxt = int(nxt_arr.item())
+                else:
+                    ps = mx.softmax(lg_s / temperature)
+                    mx.eval(ps, h_s_arr, s_hidden)
+                    p_np = np.maximum(np.array(ps, dtype=np.float64), 0.0)
+                    nxt = int(np.random.choice(len(p_np), p=p_np / p_np.sum()))
+                last_H = float(h_s_arr.item())
+                hidden = s_hidden
+                solo_cooldown -= 1
+                self.stats["dflash_bypass_tokens"] += 1
+                if nxt in self.eos_ids:
+                    break
+                gen_ids.append(nxt)
+                n += 1
+                cur_text = self.tok.decode(gen_ids, skip_special_tokens=True)
+                if cur_text.endswith("\ufffd"):
+                    delta = ""
+                else:
+                    delta = cur_text[len(prev_text) :]
+                    prev_text = cur_text
+                yield nxt, delta, last_H
+                continue
+
             bs = min(cur_bs, block_size, max_tokens - n + 1)
             if bs <= 1:
                 break
 
             block = mx.array([[gen_ids[-1]] + [mask_id] * (bs - 1)], dtype=mx.int32)
-            draft_tokens, draft_indices, draft_probs = draft.propose(
-                block, hidden, draft_cache, temperature, logits_start=1
-            )
+            if verify_qmm_armed is not None and self.verify_kernels_active:
+                with verify_qmm_armed(True):
+                    draft_tokens, draft_indices, draft_probs = draft.propose(
+                        block, hidden, draft_cache, temperature, logits_start=1
+                    )
+            else:
+                draft_tokens, draft_indices, draft_probs = draft.propose(
+                    block, hidden, draft_cache, temperature, logits_start=1
+                )
             mx.eval(draft_tokens)
 
             verify_input = mx.concatenate([mx.array([[gen_ids[-1]]], dtype=mx.int32), draft_tokens], axis=1)
@@ -719,7 +782,11 @@ class ForkMindEngine:
                     ctx_v = list(snap.tail_token_ids) + gen_ids[-8:] + draft_tokens[0].tolist()
                     self.engram.set_context(ctx_v, alpha=alpha_d, is_decode=True)
             try:
-                v_logits = self.model(verify_input, cache=cache)
+                if verify_qmm_armed is not None and self.verify_kernels_active:
+                    with verify_qmm_armed(True):
+                        v_logits = self.model(verify_input, cache=cache)
+                else:
+                    v_logits = self.model(verify_input, cache=cache)
             finally:
                 if self.engram is not None:
                     self.engram.clear_context()
@@ -737,7 +804,7 @@ class ForkMindEngine:
                 accepted = next((i for i in range(len(d_list)) if d_list[i] != t_list[i]), len(d_list))
                 bonus = t_list[accepted]
 
-            # Vectorized GPU Shannon entropy H(p_t) across all accepted positions (0.1ms on GPU!)
+            # Vectorized GPU Shannon entropy H(p_t) across ONLY accepted positions (not rejected rows!)
             acc_logits = v_logits[0, : accepted + 1, :].astype(mx.float32)
             acc_lse = mx.logsumexp(acc_logits, axis=-1, keepdims=True)
             acc_H_arr = mx.maximum(acc_lse[..., 0] - mx.sum(mx.exp(acc_logits - acc_lse) * acc_logits, axis=-1), 0.0)
@@ -747,20 +814,30 @@ class ForkMindEngine:
 
             d_list = draft_tokens[0].tolist()
             new_tokens = (d_list[:accepted] + [bonus])[: max_tokens - n]
+            emitted = len(new_tokens)
             self.stats["dflash_cycles"] += 1
-            self.stats["dflash_accepted_tokens"] += len(new_tokens)
+            self.stats["dflash_accepted_tokens"] += emitted
 
             # Trim rejected tokens from target KV cache
             trim_t = (bs - 1) - accepted
             if trim_t > 0:
                 dflash_mlx._trim_recent_cache(cache, trim_t)
-            # Adapt block size for next cycle based on realized acceptance
+            # Adapt block size & adaptive auto-bypass based on realized acceptance
             if accepted >= bs - 2:
                 cur_bs = block_size
             elif accepted >= 4:
                 cur_bs = min(block_size, max(cur_bs, 12))
             elif accepted <= 1:
-                cur_bs = 6
+                cur_bs = min(8, block_size)
+
+            if self.dflash_adaptive:
+                recent_emits.append(emitted)
+                if len(recent_emits) > 6:
+                    recent_emits.pop(0)
+                if len(recent_emits) == 6 and (sum(recent_emits) / 6.0) < 2.4:
+                    solo_cooldown = 20
+                    draft_cache = draft.make_cache()
+                    recent_emits.clear()
 
             # Keep only accepted hidden states for next draft cycle
             hidden = v_hidden[:, : accepted + 1, :]

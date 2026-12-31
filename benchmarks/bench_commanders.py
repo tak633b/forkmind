@@ -18,13 +18,15 @@ import subprocess
 import sys
 import time
 import urllib.request
+from pathlib import Path
 
-sys.path.insert(0, "/Users/tak633b/.gemini/antigravity-cli/brain/6acb5a45-dadd-4707-9afe-9776dcab4422/scratch")
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "benchmarks"))
 from bench_council_scaling import HARD_10, grade, post
 
-PY = "/Users/tak633b/projects/qwen4-bench/venv-omlx/bin/python"
-SRV = "/Users/tak633b/projects/forkmind/server.py"
-HUB = "/Users/tak633b/.cache/huggingface/hub"
+PY = os.environ.get("FORKMIND_PYTHON") or sys.executable
+SRV = str(ROOT / "server.py")
+HUB = os.environ.get("HF_HUB_CACHE") or str(Path.home() / ".cache" / "huggingface" / "hub")
 
 
 def latest_snap(repo_dir_name: str) -> str:
@@ -116,7 +118,7 @@ def main():
     print("\n================ COMPACT COMMANDER LEADERBOARD (N=2 on HARD_10) ================", flush=True)
     for r in results:
         print(f"  {r['commander']:30s} | {r['score']:2d}/10 (math {r['math']}/5, code {r['code']}/5) | avg={r['avg_sec']:5.2f}s (judge={r['judge_sec']:5.2f}s)", flush=True)
-    with open("/Users/tak633b/.gemini/antigravity-cli/brain/6acb5a45-dadd-4707-9afe-9776dcab4422/scratch/commander_leaderboard_compact.json", "w") as f:
+    with open(ROOT / "benchmarks" / "commander_leaderboard_compact.json", "w") as f:
         json.dump(results, f, indent=2)
 
 

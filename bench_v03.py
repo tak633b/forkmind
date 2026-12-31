@@ -19,9 +19,11 @@ import sys
 import tempfile
 import time
 from collections import Counter
+from pathlib import Path
 from typing import Optional
 
-sys.path.insert(0, "/Users/tak633b/projects/forkmind")
+ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT))
 from engine import ForkMindEngine  # noqa: E402
 from harness import ForkMindHarness, extract_python_code, run_python_sandbox  # noqa: E402
 from bench_arc_and_bcb import (  # noqa: E402
@@ -32,7 +34,7 @@ from bench_arc_and_bcb import (  # noqa: E402
     fmt_grid,
 )
 
-OUT_JSON = "/Users/tak633b/projects/forkmind/forkmind_v03_results.json"
+OUT_JSON = str(ROOT / "forkmind_v03_results.json")
 
 
 # ---------------- ARC-AGI v0.3 Enhanced Prompt & Two-Mode Solver ----------------

@@ -13,17 +13,21 @@ Compares 3 Arms on `Glimmer 1.5 v4`:
 from __future__ import annotations
 
 import json
+import os
 import sys
 import time
+from pathlib import Path
 
-sys.path.insert(0, "/Users/tak633b/projects/dory2-nemosand")
-sys.path.insert(0, "/Users/tak633b/projects/forkmind")
+ROOT = Path(__file__).resolve().parent
+# `step3_dory2_engram_eval.py` (the factual questions) is in a separate project, next to this repo by default.
+sys.path.insert(0, os.environ.get("FORKMIND_DORY2_DIR") or str(ROOT.parent / "dory2-nemosand"))
+sys.path.insert(0, str(ROOT))
 
 from engine import ForkMindEngine  # noqa: E402
 from step3_dory2_engram_eval import FACTUAL_BENCH  # noqa: E402
 from udr import ForkMindUDR, HybridKnowledgeIndex  # noqa: E402
 
-OUT_JSON = "/Users/tak633b/projects/forkmind/forkmind_udr_bench.json"
+OUT_JSON = str(ROOT / "forkmind_udr_bench.json")
 
 # 10 Unanswerable / Fake-Entity Hallucination Traps (MUST abstain with UNKNOWN / 不明 / 存在しない)
 HALLUCINATION_TRAPS = [

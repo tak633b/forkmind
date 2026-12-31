@@ -192,7 +192,7 @@ def solve_arc_task(task: dict, max_rounds: int = 3) -> dict:
 
 def main() -> None:
     tasks = json.loads(ARC_PATH.read_text(encoding="utf-8"))
-    out_path = Path("/Users/tak633b/.gemini/antigravity-cli/brain/6acb5a45-dadd-4707-9afe-9776dcab4422/scratch/arc_breakthrough_v21.json")
+    out_path = ROOT / "benchmarks" / "arc_breakthrough_v21.json"
     results = []
     hits = 0
     train_full = 0

@@ -205,7 +205,7 @@ def main() -> None:
     ]
 
     results = []
-    out_path = Path("/Users/tak633b/.gemini/antigravity-cli/brain/6acb5a45-dadd-4707-9afe-9776dcab4422/scratch/hetero_council_results.json")
+    out_path = Path(__file__).resolve().parent / "hetero_council_results.json"
     for name, cfg in configs:
         r = run_config(name, cfg, arc_tasks, bcb_tasks)
         results.append(r)

@@ -19,15 +19,17 @@ import re
 import sys
 import time
 import urllib.request
+from pathlib import Path
 
-sys.path.insert(0, "/Users/tak633b/projects/forkmind")
+ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT))
 from engine import ForkMindEngine  # noqa: E402
 from harness import ForkMindHarness, extract_python_code, run_python_sandbox, strip_thinking  # noqa: E402
 from bench_arc_and_bcb import BCB_PATH, eval_bcb_code  # noqa: E402
 
 QWEN4_URL = "http://127.0.0.1:18941/v1/chat/completions"
 QWEN4_MODEL = "mlx-community/Qwen4-35B-A3B-4bit-text"
-OUT_JSON = "/Users/tak633b/projects/forkmind/forkmind_v04_cross_model_bcb.json"
+OUT_JSON = str(ROOT / "forkmind_v04_cross_model_bcb.json")
 
 
 def ask_qwen4(system_msg: str, user_msg: str, max_tokens: int = 1024, reasoning_effort: str = "medium") -> str:

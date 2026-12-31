@@ -100,7 +100,7 @@ MATRIX = [
 
 def main() -> None:
     bcb_tasks = json.loads(BCB_PATH.read_text(encoding="utf-8"))
-    out_path = Path("/Users/tak633b/.gemini/antigravity-cli/brain/6acb5a45-dadd-4707-9afe-9776dcab4422/scratch/combinatorial_matrix_bcb.json")
+    out_path = Path(__file__).resolve().parent / "combinatorial_matrix_bcb.json"
     results = []
 
     for name, cfg in MATRIX:

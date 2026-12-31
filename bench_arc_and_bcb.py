@@ -16,16 +16,17 @@ import time
 from pathlib import Path
 from typing import Optional
 
-sys.path.insert(0, "/Users/tak633b/projects/forkmind")
+ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT))
 from engine import ForkMindEngine  # noqa: E402
 from harness import ForkMindHarness, extract_python_code, run_python_sandbox  # noqa: E402
 
-sys.path.insert(0, str(Path(__file__).resolve().parent / "benchmarks"))
+sys.path.insert(0, str(ROOT / "benchmarks"))
 from bcb_grading import eval_bcb_code  # noqa: E402,F401  (re-exported for bench_bcb_cross_model.py)
 
-ARC_PATH = "/Users/tak633b/projects/forkmind/benchmarks/arc_eval_20.json"
-BCB_PATH = "/Users/tak633b/projects/forkmind/benchmarks/bcb_hard_20.json"
-OUT_JSON = "/Users/tak633b/projects/forkmind/forkmind_arc_bcb_results.json"
+ARC_PATH = str(ROOT / "benchmarks" / "arc_eval_20.json")
+BCB_PATH = str(ROOT / "benchmarks" / "bcb_hard_20.json")
+OUT_JSON = str(ROOT / "forkmind_arc_bcb_results.json")
 
 
 # ---------------- ARC-AGI Helpers ----------------

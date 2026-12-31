@@ -22,9 +22,10 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Optional
+import urllib.error
 from urllib.parse import parse_qs, urlparse
 
-from batcher import ContinuousBatchScheduler
+from backend_proxy import ExternalBackendClient, enrich_messages_with_memory
 from brain_vault import BrainVault
 from compat_api import (
     anthropic_to_openai_request,
@@ -32,20 +33,37 @@ from compat_api import (
     openai_to_responses_response,
     responses_to_openai_request,
 )
-from council import ForkMindCouncil
 from dashboard import DASHBOARD_HTML
 from embeddings import ForkMindEmbedder
-from engine import DEFAULT_DRAFT_DIR, DEFAULT_ENGRAM_ADAPTER, ForkMindEngine, GLIMMER_DIR, GLIMMER_LORA
-from harness import ForkMindHarness
 from memory_sleep import MemTSleepManager
 from ontology_sqlite import OntologySQLiteStore
 from profiles import clean_model_output, format_chat_with_boundary
-from rescue import KnowledgeRescue, PeerOracleClient, SearXNGClient
 from skill_store import SkillStore
 from sleep_controller import SleepController
 from structured import extract_and_validate_json, parse_tool_calls, prepare_messages_for_tools_and_schema
-from udr import ForkMindUDR, HybridKnowledgeIndex
 from vision import ForkMindVision, message_has_images
+
+try:
+    from batcher import ContinuousBatchScheduler
+    from council import ForkMindCouncil
+    from engine import DEFAULT_DRAFT_DIR, DEFAULT_ENGRAM_ADAPTER, ForkMindEngine, GLIMMER_DIR, GLIMMER_LORA
+    from harness import ForkMindHarness
+    from rescue import KnowledgeRescue, PeerOracleClient, SearXNGClient
+    from udr import ForkMindUDR, HybridKnowledgeIndex
+except Exception:
+    ContinuousBatchScheduler = None  # type: ignore[assignment]
+    ForkMindCouncil = None  # type: ignore[assignment]
+    ForkMindEngine = None  # type: ignore[assignment]
+    ForkMindHarness = None  # type: ignore[assignment]
+    KnowledgeRescue = None  # type: ignore[assignment]
+    PeerOracleClient = None  # type: ignore[assignment]
+    SearXNGClient = None  # type: ignore[assignment]
+    ForkMindUDR = None  # type: ignore[assignment]
+    HybridKnowledgeIndex = None  # type: ignore[assignment]
+    GLIMMER_DIR = "/Users/tak633b/projects/glimmer15-upgrade/models/glimmer15-qat-mlx-4bit"
+    GLIMMER_LORA = "/Users/tak633b/projects/glimmer15-upgrade/runs/glimmer15_v4_mlx"
+    DEFAULT_DRAFT_DIR = "/Users/tak633b/projects/glimmer15-upgrade/models/ja-dflash2-v2-bf16"
+    DEFAULT_ENGRAM_ADAPTER = Path("/Users/tak633b/projects/forkmind/adapters/qwen4_ple_glimmer15.safetensors")
 
 
 _PRIORITY_MAP = {
@@ -122,47 +140,108 @@ class ForkMindState:
         embed_model: Optional[str] = None,
         served_model_name: Optional[str] = None,
         max_batch_size: int = 8,
+        backend_url: Optional[str] = None,
+        backend_model: Optional[str] = None,
+        backend_api_key: str = "",
     ):
-        self.engine = ForkMindEngine(
-            model_dir=model_dir,
-            adapter_path=adapter_path,
-            draft_model_dir=draft_model_dir,
-            engram_adapter_path=engram_adapter_path,
-            cache_dir=cache_dir,
-            kv_bits=kv_bits,
-        )
-        self.profile = self.engine.profile
-        self.served_model_name = served_model_name or self.profile.default_served_name
-        self.harness = ForkMindHarness(self.engine)
         self.docs = load_knowledge_dir(knowledge_dir)
-        self.index = HybridKnowledgeIndex(self.docs)
-        self.udr = ForkMindUDR(self.engine, self.index)
-        self.search_client = SearXNGClient(search_url) if search_url else None
-        self.peer = PeerOracleClient(peer_url, model_id=peer_model, api_key=peer_api_key) if peer_url else None
-        self.rescue = KnowledgeRescue(self.index, search_client=self.search_client, peer=self.peer)
         self.embedder = ForkMindEmbedder(model_path=embed_model)
-        self.vision = ForkMindVision(model_dir=model_dir, profile=self.profile)
-        self.scheduler = ContinuousBatchScheduler(self.engine, max_batch_size=max_batch_size)
-        self.council_judge = (
-            PeerOracleClient(council_judge_url, model_id=council_judge_model, timeout_sec=60.0)
-            if council_judge_url
-            else self.peer
-        )
-        self.swarm_peer = (
-            PeerOracleClient(swarm_url, model_id=swarm_model, timeout_sec=90.0)
-            if swarm_url
-            else None
-        )
-        self.council = ForkMindCouncil(
-            self.engine,
-            self.scheduler,
-            default_peer=self.council_judge,
-            reasoning_peer=self.peer,
-            swarm_peer=self.swarm_peer,
-        )
         mem_path = memory_dir or str(Path(__file__).resolve().parent / "memory_store")
-        self.engine.init_gradient_memory(mem_path)
         self._last_gm_sleep: Optional[dict] = None
+
+        if backend_url:
+            self.engine = None
+            self.scheduler = None
+            self.profile = None
+            self.harness = None
+            self.udr = None
+            self.vision = None
+            self.council = None
+            self.backend = ExternalBackendClient(
+                backend_url,
+                backend_model or "default",
+                api_key=backend_api_key,
+            )
+            self.served_model_name = served_model_name or backend_model or "forkmind"
+            self.index = HybridKnowledgeIndex(self.docs) if HybridKnowledgeIndex is not None else None
+            self.search_client = SearXNGClient(search_url) if (search_url and SearXNGClient is not None) else None
+            self.peer = (
+                PeerOracleClient(peer_url, model_id=peer_model, api_key=peer_api_key)
+                if (peer_url and PeerOracleClient is not None)
+                else None
+            )
+            self.rescue = (
+                KnowledgeRescue(self.index, search_client=self.search_client, peer=self.peer)
+                if (self.index is not None and KnowledgeRescue is not None)
+                else None
+            )
+            self.council_judge = (
+                PeerOracleClient(council_judge_url, model_id=council_judge_model, timeout_sec=60.0)
+                if (council_judge_url and PeerOracleClient is not None)
+                else self.peer
+            )
+            self.swarm_peer = (
+                PeerOracleClient(swarm_url, model_id=swarm_model, timeout_sec=90.0)
+                if (swarm_url and PeerOracleClient is not None)
+                else None
+            )
+        else:
+            if ForkMindEngine is None:
+                from batcher import ContinuousBatchScheduler as _CBS
+                from council import ForkMindCouncil as _FMC
+                from engine import ForkMindEngine as _FME
+                from harness import ForkMindHarness as _FMH
+                from rescue import KnowledgeRescue as _KR, PeerOracleClient as _POC, SearXNGClient as _SXC
+                from udr import ForkMindUDR as _UDR, HybridKnowledgeIndex as _HKI
+            else:
+                _CBS = ContinuousBatchScheduler
+                _FMC = ForkMindCouncil
+                _FME = ForkMindEngine
+                _FMH = ForkMindHarness
+                _KR = KnowledgeRescue
+                _POC = PeerOracleClient
+                _SXC = SearXNGClient
+                _UDR = ForkMindUDR
+                _HKI = HybridKnowledgeIndex
+
+            self.backend = None
+            self.engine = _FME(
+                model_dir=model_dir,
+                adapter_path=adapter_path,
+                draft_model_dir=draft_model_dir,
+                engram_adapter_path=engram_adapter_path,
+                cache_dir=cache_dir,
+                kv_bits=kv_bits,
+            )
+            self.profile = self.engine.profile
+            self.served_model_name = served_model_name or self.profile.default_served_name
+            self.harness = _FMH(self.engine)
+            self.index = _HKI(self.docs)
+            self.udr = _UDR(self.engine, self.index)
+            self.search_client = _SXC(search_url) if search_url else None
+            self.peer = _POC(peer_url, model_id=peer_model, api_key=peer_api_key) if peer_url else None
+            self.rescue = _KR(self.index, search_client=self.search_client, peer=self.peer)
+            self.vision = ForkMindVision(model_dir=model_dir, profile=self.profile)
+            self.scheduler = _CBS(self.engine, max_batch_size=max_batch_size)
+            self.council_judge = (
+                _POC(council_judge_url, model_id=council_judge_model, timeout_sec=60.0)
+                if council_judge_url
+                else self.peer
+            )
+            self.swarm_peer = (
+                _POC(swarm_url, model_id=swarm_model, timeout_sec=90.0)
+                if swarm_url
+                else None
+            )
+            self.council = _FMC(
+                self.engine,
+                self.scheduler,
+                default_peer=self.council_judge,
+                reasoning_peer=self.peer,
+                swarm_peer=self.swarm_peer,
+            )
+            self.engine.init_gradient_memory(mem_path)
+
         self.ontology = OntologySQLiteStore(Path(mem_path) / "ontology.sqlite3")
         self.vault = BrainVault(Path(mem_path) / "brain")
         self.skills = SkillStore(Path(mem_path) / "skills")
@@ -177,6 +256,8 @@ class ForkMindState:
                 self.vault.sync_from_ontology(self.ontology)
             except Exception:
                 pass
+            if self.engine is None or self.scheduler is None:
+                return
             try:
                 docs = [f"{c['topic']}: {c['fact']}" for c in cards if c.get("fact")]
                 if docs:
@@ -204,6 +285,16 @@ class ForkMindState:
             self.add_knowledge_dir(str(Path(mem_path) / "udr_cards"))
 
     def gradient_memory_stats(self) -> dict:
+        if self.engine is None:
+            return {
+                "enabled": False,
+                "active": False,
+                "num_docs": 0,
+                "target_layers": [],
+                "entries_per_layer": {},
+                "gm_path": None,
+                "last_consolidation": self._last_gm_sleep,
+            }
         gm = self.engine.gradient_memory
         if gm is None or not gm.banks:
             return {
@@ -227,10 +318,16 @@ class ForkMindState:
         new_docs = load_knowledge_dir(folder)
         def _update():
             self.docs.extend(new_docs)
-            self.index = HybridKnowledgeIndex(self.docs)
-            self.udr.index = self.index
-            self.rescue.index = self.index
-        self.scheduler.run_exclusive(_update, priority=10)
+            if self.index is not None and HybridKnowledgeIndex is not None:
+                self.index = HybridKnowledgeIndex(self.docs)
+                if self.udr is not None:
+                    self.udr.index = self.index
+                if self.rescue is not None:
+                    self.rescue.index = self.index
+        if self.scheduler is not None:
+            self.scheduler.run_exclusive(_update, priority=10)
+        else:
+            _update()
         return len(new_docs)
 
 
@@ -251,6 +348,8 @@ def make_handler(state: ForkMindState):
     for alias in ("forkmind", "forkmind-fast", "forkmind-engram", "forkmind-udr", "forkmind-deep", "forkmind-council"):
         if alias not in model_ids:
             model_ids.append(alias)
+    if state.backend is not None and state.backend.default_model not in model_ids:
+        model_ids.append(state.backend.default_model)
     MODELS = [{"id": mid, "object": "model", "owned_by": "forkmind"} for mid in model_ids]
 
     class Handler(BaseHTTPRequestHandler):
@@ -285,9 +384,43 @@ def make_handler(state: ForkMindState):
                 self._send_html(DASHBOARD_HTML)
                 return
             if path == "/health":
+                if state.backend is not None:
+                    self._send_json(200, {
+                        "status": "ok",
+                        "engine": "ForkMind-v2.0",
+                        "backend_mode": "external",
+                        "backend_url": state.backend.base_url,
+                        "backend_model": state.backend.default_model,
+                        "served_model": primary_id,
+                        "model_family": "external",
+                        "model_type": "external",
+                        "hidden_size": 0,
+                        "dflash_enabled": False,
+                        "engram_enabled": False,
+                        "engram_mode": "off",
+                        "peer_oracle": state.peer.model_id if state.peer else None,
+                        "council_judge": state.council_judge.model_id if state.council_judge else "self",
+                        "swarm_peer": state.swarm_peer.model_id if state.swarm_peer else None,
+                        "search_url": state.search_client.base_url if state.search_client else None,
+                        "cache_dir": None,
+                        "kv_bits": None,
+                        "embed_model": state.embedder.model_name if state.embedder.available else None,
+                        "vision_supported": False,
+                        "embed_stats": state.embedder.stats,
+                        "memory_stats": state.memory.stats,
+                        "gradient_memory": state.gradient_memory_stats(),
+                        "ontology": state.ontology.stats(),
+                        "active_batch_size": 0,
+                        "queue_depth": 0,
+                        "prefix_cache_entries": 0,
+                        "udr_docs": state.index.N if state.index else len(state.docs),
+                        "rescue_stats": state.rescue.stats if state.rescue else {},
+                    })
+                    return
                 self._send_json(200, {
                     "status": "ok",
                     "engine": "ForkMind-v2.0",
+                    "backend_mode": "local",
                     "served_model": primary_id,
                     "model_family": state.profile.family,
                     "model_type": state.profile.model_type,
@@ -370,8 +503,36 @@ def make_handler(state: ForkMindState):
                     "active_index": state.skills.render_active_index(),
                 })
             elif path == "/v1/models":
-                self._send_json(200, {"object": "list", "data": MODELS})
+                if state.backend is not None:
+                    self._send_json(200, {
+                        "object": "list",
+                        "data": MODELS,
+                        "backend_mode": "external",
+                        "backend_url": state.backend.base_url,
+                        "backend_model": state.backend.default_model,
+                    })
+                else:
+                    self._send_json(200, {"object": "list", "data": MODELS})
             elif path == "/v1/stats":
+                if state.backend is not None:
+                    self._send_json(200, {
+                        "engine": "ForkMind-v2.0",
+                        "backend_mode": "external",
+                        "backend_url": state.backend.base_url,
+                        "backend_model": state.backend.default_model,
+                        "served_model": primary_id,
+                        "model_family": "external",
+                        "dflash_enabled": False,
+                        "engram_enabled": False,
+                        "peer_oracle": state.peer.model_id if state.peer else None,
+                        "council_judge": state.council_judge.model_id if state.council_judge else "self",
+                        "search_url": state.search_client.base_url if state.search_client else None,
+                        "active_batch_size": 0,
+                        "queue_depth": 0,
+                        "prefix_cache_entries": 0,
+                        "udr_docs": state.index.N if state.index else len(state.docs),
+                    })
+                    return
                 self._send_json(200, {
                     "engine": "ForkMind-v2.0",
                     "served_model": primary_id,
@@ -401,7 +562,7 @@ def make_handler(state: ForkMindState):
 
             if self.path == "/v1/knowledge/index":
                 n = state.add_knowledge_dir(body.get("folder", ""))
-                self._send_json(200, {"indexed_chunks": n, "total_docs": state.index.N})
+                self._send_json(200, {"indexed_chunks": n, "total_docs": state.index.N if state.index else len(state.docs)})
                 return
 
             if self.path == "/v1/memory/add":
@@ -644,7 +805,68 @@ def make_handler(state: ForkMindState):
                 self._handle_chat_completions(body)
             return
 
+        def _handle_external_chat_completions(self, body: dict):
+            raw_messages = body.get("messages", [])
+            include_memory = body.get("forkmind_memory", True) is not False
+            if include_memory:
+                enriched_messages, mem_meta = enrich_messages_with_memory(
+                    raw_messages,
+                    state.ontology,
+                    state.vault,
+                    state.skills,
+                    include_memory=True,
+                )
+            else:
+                enriched_messages = [dict(m) for m in raw_messages if isinstance(m, dict)]
+                mem_meta = {
+                    "stable_prefix_bytes": 0,
+                    "dynamic_context_bytes": 0,
+                    "facts_injected": 0,
+                    "vault_hits": 0,
+                    "as_of": None,
+                }
+
+            req_model = body.get("model")
+            if not req_model or req_model in ("forkmind", "default"):
+                target_model = state.backend.default_model
+            else:
+                target_model = str(req_model)
+
+            forward_payload = dict(body)
+            forward_payload.pop("forkmind_memory", None)
+            forward_payload["model"] = target_model
+            forward_payload["messages"] = enriched_messages
+
+            stream = bool(body.get("stream", False))
+            try:
+                if stream:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.end_headers()
+                    for chunk in state.backend.chat_completions_stream(forward_payload):
+                        self.wfile.write(chunk)
+                        self.wfile.flush()
+                    return
+
+                resp = state.backend.chat_completions(forward_payload)
+                if isinstance(resp, dict):
+                    resp["forkmind_memory_meta"] = mem_meta
+                self._send_json(200, resp)
+            except urllib.error.HTTPError as e:
+                err_body = e.read().decode("utf-8", errors="replace") if e.fp else str(e)
+                try:
+                    err_obj = json.loads(err_body)
+                except Exception:
+                    err_obj = {"error": {"message": err_body, "type": "external_backend_http_error"}}
+                self._send_json(e.code, err_obj)
+            except Exception as e:
+                self._send_json(502, {"error": {"message": str(e), "type": "external_backend_error"}})
+
         def _handle_chat_completions(self, body: dict):
+            if state.backend is not None:
+                self._handle_external_chat_completions(body)
+                return
             model_id = body.get("model", primary_id)
             raw_messages = body.get("messages", [])
             tools = body.get("tools")
@@ -1150,6 +1372,21 @@ def main() -> None:
     ap.add_argument("--embed-model", default=None, help="Optional local embedding model path for /v1/embeddings")
     ap.add_argument("--max-batch-size", type=int, default=12, help="Max concurrent GPU batch size (Continuous Batching)")
     ap.add_argument("--knowledge-dir", default=None)
+    ap.add_argument(
+        "--backend-url",
+        default=os.environ.get("FORKMIND_BACKEND_URL"),
+        help="Optional external OpenAI-compatible backend URL (e.g. oMLX or Splash) for External Backend Mode",
+    )
+    ap.add_argument(
+        "--backend-model",
+        default=os.environ.get("FORKMIND_BACKEND_MODEL"),
+        help="Default upstream model ID when running in External Backend Mode",
+    )
+    ap.add_argument(
+        "--backend-api-key",
+        default=os.environ.get("FORKMIND_BACKEND_API_KEY", ""),
+        help="Optional Bearer API key for the external backend",
+    )
     args = ap.parse_args()
 
     # Smart defaults when running the bundled Glimmer 1.5 path without overriding flags
@@ -1171,11 +1408,18 @@ def main() -> None:
         if cand and os.path.isfile(cand):
             engram_path = cand
 
-    print(
-        f"[ForkMind v1.0] Loading ({args.model_dir}) | DFlash-2={draft_dir or 'OFF'} "
-        f"| Engram={engram_path or 'OFF'} | Peer={args.peer_url or 'OFF'} | MaxBatch={args.max_batch_size}...",
-        flush=True,
-    )
+    if args.backend_url:
+        print(
+            f"[ForkMind v2.0] Starting External Backend Mode -> {args.backend_url} "
+            f"(model={args.backend_model or 'default'})...",
+            flush=True,
+        )
+    else:
+        print(
+            f"[ForkMind v1.0] Loading ({args.model_dir}) | DFlash-2={draft_dir or 'OFF'} "
+            f"| Engram={engram_path or 'OFF'} | Peer={args.peer_url or 'OFF'} | MaxBatch={args.max_batch_size}...",
+            flush=True,
+        )
     state = ForkMindState(
         args.model_dir, adapter, args.knowledge_dir,
         draft_model_dir=draft_dir, engram_adapter_path=engram_path,
@@ -1185,16 +1429,25 @@ def main() -> None:
         search_url=args.search_url, cache_dir=args.cache_dir, memory_dir=args.memory_dir, kv_bits=args.kv_bits,
         embed_model=args.embed_model,
         served_model_name=args.served_model_name, max_batch_size=args.max_batch_size,
+        backend_url=args.backend_url, backend_model=args.backend_model, backend_api_key=args.backend_api_key,
     )
-    print(
-        f"[ForkMind v1.0] Ready in {state.engine.load_sec:.2f}s | Model={state.served_model_name} "
-        f"(family={state.profile.family}, H={state.profile.hidden_size}) "
-        f"| Batching={'ON(max=' + str(args.max_batch_size) + ')' if state.scheduler.stats['batching_supported'] else 'OFF'} "
-        f"| DFlash-2={'ON' if state.engine.draft else 'OFF'} "
-        f"| Engram={'ON' if state.engine.engram else 'OFF'} "
-        f"| Peer={state.peer.model_id if state.peer else 'OFF'}",
-        flush=True,
-    )
+    if state.backend is not None:
+        print(
+            f"[ForkMind v2.0] External Backend Ready | Served={state.served_model_name} "
+            f"| Backend={state.backend.base_url} (default_model={state.backend.default_model}) "
+            f"| Ontology={state.ontology.stats()['entities']} entities",
+            flush=True,
+        )
+    else:
+        print(
+            f"[ForkMind v1.0] Ready in {state.engine.load_sec:.2f}s | Model={state.served_model_name} "
+            f"(family={state.profile.family}, H={state.profile.hidden_size}) "
+            f"| Batching={'ON(max=' + str(args.max_batch_size) + ')' if state.scheduler.stats['batching_supported'] else 'OFF'} "
+            f"| DFlash-2={'ON' if state.engine.draft else 'OFF'} "
+            f"| Engram={'ON' if state.engine.engram else 'OFF'} "
+            f"| Peer={state.peer.model_id if state.peer else 'OFF'}",
+            flush=True,
+        )
     print(f"[ForkMind v2.0] Listening on http://{args.host}:{args.port}/v1", flush=True)
 
     class _ForkMindHTTPServer(ThreadingHTTPServer):

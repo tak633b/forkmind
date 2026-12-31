@@ -17,6 +17,15 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0"]
+# Needed to grade the BigCodeBench-Hard tasks (benchmarks/)
+bench = [
+    "beautifulsoup4>=4.12",
+    "faker>=20.0",
+    "legacy-cgi>=2.6; python_version >= '3.13'",
+    "pandas>=2.0",
+    "psutil>=5.9",
+    "requests>=2.31",
+]
 
 [project.scripts]
 forkmind = "cli:main"

@@ -2,6 +2,7 @@
 // ForkMind v4 Native — Rust 1.101 + Blood 0.0.29 + Bare-Metal Apple Silicon Metal 4
 // Zero llama.cpp, Zero MLX, Zero Python on inference hot path.
 mod blood_ffi;
+mod glimmer;
 mod loader;
 mod photon;
 
@@ -58,6 +59,20 @@ unsafe extern "C" {
 fn main() {
     unsafe {
         blood_ffi::blood_thread_enter();
+    }
+
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() >= 5 && args[1] == "--generate" {
+        let model_dir = Path::new(&args[2]);
+        let prompt_ids: Vec<u32> = args[3]
+            .split(',')
+            .filter_map(|s| s.trim().parse::<u32>().ok())
+            .collect();
+        let max_new: usize = args[4].parse().unwrap_or(24);
+        let metallib = Path::new("../metal/forkmind.metallib");
+        glimmer::run_native_generate(metallib, model_dir, &prompt_ids, max_new);
+        unsafe { blood_ffi::blood_thread_leave() };
+        return;
     }
 
     println!("=== ForkMind v4 Native (Rust 1.101 + Blood 0.0.29 + Bare-Metal Metal 4) ===");

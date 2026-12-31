@@ -722,3 +722,251 @@ kernel void forkmind_gqa_attn_bf16(
         if (d < p.head_dim) orow[d] = bfloat(o_reg[e] * inv_sum);
     }
 }
+
+// ---------------------------------------------------------------------------
+// 12. Full Muse-Glimmer-1.5-30B Native BF16 Decode Kernels
+// ---------------------------------------------------------------------------
+struct CenteredRmsParams {
+    uint hidden_size;
+    float eps;
+    uint add_to_residual; // 1 = residual[i] += norm_out[i], 0 = out[i] = norm_out[i]
+};
+
+kernel void forkmind_centered_rmsnorm_bf16(
+    device const bfloat* x        [[buffer(0)]],
+    device const bfloat* weight   [[buffer(1)]],
+    device bfloat*       out      [[buffer(2)]], // out (or residual when add_to_residual=1)
+    constant CenteredRmsParams& p [[buffer(3)]],
+    uint                 tid      [[thread_index_in_threadgroup]],
+    uint                 tg_sz    [[threads_per_threadgroup]]
+) {
+    float local_ss = 0.0f;
+    for (uint i = tid; i < p.hidden_size; i += tg_sz) {
+        float v = float(x[i]);
+        local_ss = fma(v, v, local_ss);
+    }
+
+    threadgroup float tg_buf[32];
+    uint sg_id = tid >> 5;
+    uint lane = tid & 31;
+    float sg_sum = simd_sum(local_ss);
+    if (lane == 0) tg_buf[sg_id] = sg_sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint n_sg = (tg_sz + 31) >> 5;
+    if (sg_id == 0) {
+        float v = (lane < n_sg) ? tg_buf[lane] : 0.0f;
+        float total_ss = simd_sum(v);
+        if (lane == 0) tg_buf[0] = rsqrt(total_ss / float(p.hidden_size) + p.eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float inv_rms = tg_buf[0];
+    if (p.add_to_residual) {
+        for (uint i = tid; i < p.hidden_size; i += tg_sz) {
+            float nrm = float(x[i]) * inv_rms * (1.0f + float(weight[i]));
+            out[i] = bfloat(float(out[i]) + nrm);
+        }
+    } else {
+        for (uint i = tid; i < p.hidden_size; i += tg_sz) {
+            out[i] = bfloat(float(x[i]) * inv_rms * (1.0f + float(weight[i])));
+        }
+    }
+}
+
+struct ScalelessRmsParams {
+    uint dim;
+    float eps;
+    float scale;
+};
+
+// Works for both embedding norm (1 row, dim=6656) and per-head QK-norm (num_heads rows, dim=128)
+kernel void forkmind_scaleless_rmsnorm_bf16(
+    device bfloat*             x     [[buffer(0)]], // in-place [rows, dim]
+    constant ScalelessRmsParams& p   [[buffer(1)]],
+    uint                       row   [[threadgroup_position_in_grid]],
+    uint                       tid   [[thread_index_in_threadgroup]],
+    uint                       tg_sz [[threads_per_threadgroup]]
+) {
+    device bfloat* xr = x + (size_t)row * p.dim;
+    float local_ss = 0.0f;
+    for (uint i = tid; i < p.dim; i += tg_sz) {
+        float v = float(xr[i]);
+        local_ss = fma(v, v, local_ss);
+    }
+    threadgroup float tg_buf[32];
+    uint sg_id = tid >> 5;
+    uint lane = tid & 31;
+    float sg_sum = simd_sum(local_ss);
+    if (lane == 0) tg_buf[sg_id] = sg_sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint n_sg = (tg_sz + 31) >> 5;
+    if (sg_id == 0) {
+        float v = (lane < n_sg) ? tg_buf[lane] : 0.0f;
+        float total_ss = simd_sum(v);
+        if (lane == 0) tg_buf[0] = rsqrt(total_ss / float(p.dim) + p.eps) * p.scale;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float mult = tg_buf[0];
+    for (uint i = tid; i < p.dim; i += tg_sz) {
+        xr[i] = bfloat(float(xr[i]) * mult);
+    }
+}
+
+kernel void forkmind_rope_bf16(
+    device bfloat*       qk  [[buffer(0)]], // [num_heads, head_dim]
+    constant RopeParams& p   [[buffer(1)]],
+    uint2                gid [[thread_position_in_grid]] // (pair_idx, head_idx)
+) {
+    uint half_d = p.head_dim >> 1;
+    if (gid.x >= half_d || gid.y >= p.num_heads) return;
+    float pos = float(p.pos_offset);
+    float freq = pow(p.theta, -2.0f * float(gid.x) / float(p.head_dim));
+    float angle = pos * freq;
+    float c = cos(angle);
+    float s = sin(angle);
+    size_t base = (size_t)gid.y * p.head_dim;
+    float x0 = float(qk[base + gid.x]);
+    float x1 = float(qk[base + gid.x + half_d]);
+    qk[base + gid.x]          = bfloat(x0 * c - x1 * s);
+    qk[base + gid.x + half_d] = bfloat(x0 * s + x1 * c);
+}
+
+struct KvWriteAttnParams {
+    uint num_q_heads;
+    uint num_kv_heads;
+    uint head_dim;
+    uint pos;        // current token position (0-indexed)
+    uint window;     // sliding window (0 = full attention)
+    float scale;
+};
+
+kernel void forkmind_kv_write_bf16(
+    device const bfloat* k_in    [[buffer(0)]],
+    device const bfloat* v_in    [[buffer(1)]],
+    device bfloat*       k_cache [[buffer(2)]],
+    device bfloat*       v_cache [[buffer(3)]],
+    constant KvWriteAttnParams& p [[buffer(4)]],
+    uint                 gid     [[thread_position_in_grid]]
+) {
+    uint kv_dim = p.num_kv_heads * p.head_dim;
+    if (gid >= kv_dim) return;
+    size_t dst = (size_t)p.pos * kv_dim + gid;
+    k_cache[dst] = k_in[gid];
+    v_cache[dst] = v_in[gid];
+}
+
+kernel void forkmind_gqa_decode_bf16(
+    device const bfloat* q       [[buffer(0)]], // [num_q_heads, head_dim]
+    device const bfloat* k_cache [[buffer(1)]], // [max_seq, num_kv_heads, head_dim]
+    device const bfloat* v_cache [[buffer(2)]], // [max_seq, num_kv_heads, head_dim]
+    device const bfloat* gate    [[buffer(3)]], // [num_q_heads * head_dim] (Glimmer output gate!)
+    device bfloat*       out     [[buffer(4)]], // [num_q_heads * head_dim]
+    constant KvWriteAttnParams& p [[buffer(5)]],
+    uint                 q_head  [[threadgroup_position_in_grid]],
+    uint                 lane    [[thread_index_in_simdgroup]]
+) {
+    if (q_head >= p.num_q_heads) return;
+    uint kv_head = q_head / (p.num_q_heads / p.num_kv_heads);
+    device const bfloat* qr = q + (size_t)q_head * p.head_dim;
+    device const bfloat* gr = gate + (size_t)q_head * p.head_dim;
+    device bfloat* orow = out + (size_t)q_head * p.head_dim;
+
+    float q_reg[4];
+    float o_reg[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    uint elems = min(4u, (p.head_dim + 31) >> 5);
+    for (uint e = 0; e < elems; ++e) {
+        uint d = lane + e * 32;
+        q_reg[e] = (d < p.head_dim) ? float(qr[d]) : 0.0f;
+    }
+
+    uint seq_len = p.pos + 1;
+    uint start_t = (p.window > 0 && seq_len > p.window) ? (seq_len - p.window) : 0;
+
+    float max_s = -INFINITY;
+    float sum_exp = 0.0f;
+    for (uint t = start_t; t < seq_len; ++t) {
+        size_t kv_off = ((size_t)t * p.num_kv_heads + kv_head) * p.head_dim;
+        float dot = 0.0f;
+        for (uint e = 0; e < elems; ++e) {
+            uint d = lane + e * 32;
+            if (d < p.head_dim) dot = fma(q_reg[e], float(k_cache[kv_off + d]), dot);
+        }
+        float score = simd_sum(dot) * p.scale;
+        float new_max = max(max_s, score);
+        float alpha = exp(max_s - new_max);
+        float w = exp(score - new_max);
+        sum_exp = sum_exp * alpha + w;
+        for (uint e = 0; e < elems; ++e) {
+            uint d = lane + e * 32;
+            float vv = (d < p.head_dim) ? float(v_cache[kv_off + d]) : 0.0f;
+            o_reg[e] = o_reg[e] * alpha + w * vv;
+        }
+        max_s = new_max;
+    }
+
+    float inv_sum = (sum_exp > 0.0f) ? (1.0f / sum_exp) : 0.0f;
+    for (uint e = 0; e < elems; ++e) {
+        uint d = lane + e * 32;
+        if (d < p.head_dim) {
+            float g = float(gr[d]);
+            float sig = 1.0f / (1.0f + exp(-g));
+            orow[d] = bfloat((o_reg[e] * inv_sum) * sig);
+        }
+    }
+}
+
+kernel void forkmind_swiglu_bf16(
+    device const bfloat* gate [[buffer(0)]],
+    device const bfloat* up   [[buffer(1)]],
+    device bfloat*       out  [[buffer(2)]],
+    constant uint&       n    [[buffer(3)]],
+    uint                 gid  [[thread_position_in_grid]]
+) {
+    if (gid >= n) return;
+    float g = float(gate[gid]);
+    float silu = g / (1.0f + exp(-g));
+    out[gid] = bfloat(silu * float(up[gid]));
+}
+
+kernel void forkmind_argmax_bf16(
+    device const bfloat*   logits  [[buffer(0)]],
+    device int32_t*        out_ids [[buffer(1)]],
+    constant ArgmaxParams& p       [[buffer(2)]],
+    uint                   tid     [[thread_index_in_threadgroup]],
+    uint                   tg_sz   [[threads_per_threadgroup]]
+) {
+    float best_v = -INFINITY;
+    uint best_i = 0;
+    for (uint i = tid; i < p.vocab_size; i += tg_sz) {
+        float v = float(logits[i]);
+        if (v > best_v) {
+            best_v = v;
+            best_i = i;
+        }
+    }
+    threadgroup float s_val[32];
+    threadgroup uint  s_idx[32];
+    uint sg_id = tid >> 5;
+    uint lane = tid & 31;
+    for (ushort off = 16; off > 0; off >>= 1) {
+        float ov = simd_shuffle_down(best_v, off);
+        uint  oi = simd_shuffle_down(best_i, off);
+        if (ov > best_v) { best_v = ov; best_i = oi; }
+    }
+    if (lane == 0) { s_val[sg_id] = best_v; s_idx[sg_id] = best_i; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint n_sg = (tg_sz + 31) >> 5;
+    if (sg_id == 0) {
+        best_v = (lane < n_sg) ? s_val[lane] : -INFINITY;
+        best_i = (lane < n_sg) ? s_idx[lane] : 0;
+        for (ushort off = 16; off > 0; off >>= 1) {
+            float ov = simd_shuffle_down(best_v, off);
+            uint  oi = simd_shuffle_down(best_i, off);
+            if (ov > best_v) { best_v = ov; best_i = oi; }
+        }
+        if (lane == 0) out_ids[0] = int32_t(best_i);
+    }
+}

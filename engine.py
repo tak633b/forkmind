@@ -61,6 +61,13 @@ except Exception:
     apply_verify_kernels = None
     verify_qmm_armed = None
 
+try:
+    from pend_verifier import PENDConfig, extract_pend_stats_mlx, pend_verify_from_stats
+except Exception:
+    PENDConfig = None
+    extract_pend_stats_mlx = None
+    pend_verify_from_stats = None
+
 from profiles import detect_model_profile
 
 
@@ -125,6 +132,8 @@ class ForkMindEngine:
         draft_model_dir: Optional[str] = None,
         draft_block_size: Optional[int] = None,
         dflash_adaptive: bool = False,
+        dflash_verify_mode: str = "strict",
+        pend_config: Optional[Any] = None,
         engram_adapter_path: Optional[str] = None,
         cache_dir: Optional[str] = None,
         kv_bits: Optional[int] = None,
@@ -164,6 +173,8 @@ class ForkMindEngine:
         self.draft = None
         self.draft_hidden_tail = 128
         self.dflash_adaptive = bool(dflash_adaptive)
+        self.dflash_verify_mode = str(dflash_verify_mode or "strict").strip().lower()
+        self.pend_config = pend_config if pend_config is not None else (PENDConfig() if PENDConfig is not None else None)
         self.verify_kernels_active = False
         if draft_model_dir and os.path.isdir(draft_model_dir) and dflash_mlx is not None:
             try:
@@ -210,6 +221,8 @@ class ForkMindEngine:
             "dflash_cycles": 0,
             "dflash_accepted_tokens": 0,
             "dflash_bypass_tokens": 0,
+            "pend_rescued_mismatches": 0,
+            "pend_concurrent_spans": 0,
         }
         if memory_dir:
             self.init_gradient_memory(memory_dir)
@@ -673,11 +686,18 @@ class ForkMindEngine:
         max_tokens: int = 512,
         temperature: float = 0.0,
         top_p: float = 0.95,
+        verify_mode: Optional[str] = None,
     ) -> Iterator[tuple[int, str, float]]:
-        """100% lossless DFlash-2 block-parallel speculative streaming directly on Forkable KV."""
+        """100% lossless (strict) or PEND concurrent (pend) DFlash-2 speculative streaming on Forkable KV."""
         draft = self.draft
         block_size = draft.config.block_size
         mask_id = draft.config.mask_token_id
+        eff_verify = (verify_mode or self.dflash_verify_mode or "strict").strip().lower()
+        use_pend = (
+            eff_verify == "pend"
+            and extract_pend_stats_mlx is not None
+            and pend_verify_from_stats is not None
+        )
         cache, logits = snap.fork()
         self.stats["total_forks"] += 1
 
@@ -796,6 +816,16 @@ class ForkMindEngine:
                 target_probs = dflash_mlx._sampling_probs(v_logits, temperature, top_p, 0)
                 mx.eval(target_probs, v_hidden)
                 accepted, bonus = dflash_mlx._rejection_sample(draft_tokens, target_probs, draft_probs, draft_indices)
+            elif use_pend:
+                top1_ids, r_vals, c_vals = extract_pend_stats_mlx(v_logits, draft_tokens)
+                mx.eval(top1_ids, r_vals, c_vals, v_hidden)
+                d_list = draft_tokens[0].tolist()
+                t_list = top1_ids.tolist()
+                accepted, bonus, p_st = pend_verify_from_stats(
+                    d_list, t_list, r_vals.tolist(), c_vals.tolist(), self.pend_config
+                )
+                self.stats["pend_rescued_mismatches"] += p_st["pend_rescued_mismatches"]
+                self.stats["pend_concurrent_spans"] += p_st["pend_concurrent_spans"]
             else:
                 target_tokens = mx.argmax(v_logits, axis=-1)
                 mx.eval(target_tokens, v_hidden)
@@ -982,6 +1012,7 @@ class ForkMindEngine:
         entropy_spike_thresh: float = 1.5,
         seed: Optional[int] = None,
         return_cache: bool = False,
+        verify_mode: Optional[str] = None,
     ) -> GenerateResult:
         """Fork `snap` (0ms re-prefill), optionally append a short suffix (e.g. Think tag or
         1-line negative constraint), and decode while recording exact GPU Shannon entropy H(p_t).
@@ -1000,7 +1031,7 @@ class ForkMindEngine:
             gen_ids = []
             entropies = []
             for tid, _, h_f in self._decode_stream_dflash2(
-                snap, max_tokens=max_tokens, temperature=temperature, top_p=top_p
+                snap, max_tokens=max_tokens, temperature=temperature, top_p=top_p, verify_mode=verify_mode
             ):
                 gen_ids.append(tid)
                 entropies.append(h_f)

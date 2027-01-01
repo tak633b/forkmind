@@ -410,7 +410,7 @@ async function send() {
     const payload = {
       model: modelId,
       messages: history.map(m => ({ role: m.role, content: m.content })),
-      max_tokens: 2048,
+      max_tokens: 8192,
       temperature: 0.7,
       use_memory: memToggle.checked,
       use_web: webToggle.checked,

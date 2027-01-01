@@ -3,6 +3,7 @@
 // Powered by: Bare-Metal Metal 4 + DFlash-2 + Blood 0.0.29 (PEND / PHOTON / Sleep / TruthGuard)
 use crate::blood_ffi;
 use crate::glimmer::GlimmerEngine;
+use crate::memory::OntologyMemory;
 use crate::photon::PhotonScheduler;
 use crate::tokenizer::BpeTokenizer;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -146,6 +147,8 @@ pub fn run_server(
     println!("[ForkMind v4 Server] Loading Rust BPE tokenizer from {:?}...", tok_path);
     let tokenizer = BpeTokenizer::load(&tok_path).expect("load tokenizer.json");
     let mut engine = GlimmerEngine::load(metallib_path, model_dir, draft_dir);
+    let mem_path = Path::new("/tmp/forkmind_v4_ontology.db");
+    let memory = OntologyMemory::open(mem_path).expect("open ontology sqlite memory");
     let mut photon = PhotonScheduler::new(65_536, 4096, 512);
     let mut req_counter: u32 = 0;
 
@@ -211,9 +214,56 @@ pub fn run_server(
             continue;
         }
 
+        if method == "POST" && path == "/v1/memory/fact" {
+            let subj = extract_json_str_after(&body, "\"subject\"", 0).map(|x| x.0).unwrap_or_default();
+            let pred = extract_json_str_after(&body, "\"predicate\"", 0).map(|x| x.0).unwrap_or_default();
+            let obj  = extract_json_str_after(&body, "\"object\"", 0).map(|x| x.0).unwrap_or_default();
+            let is_bg = extract_json_bool(&body, "\"background\"");
+            match memory.add_fact(&subj, &pred, &obj, is_bg) {
+                Ok(admitted) => {
+                    let j = format!("{{\"admitted\":{},\"truth_guard\":\"blood-0.0.29\"}}", admitted);
+                    write_http_json(&mut stream, "200 OK", &j);
+                }
+                Err(e) => {
+                    let j = format!("{{\"error\":\"{}\"}}", json_escape(&e));
+                    write_http_json(&mut stream, "500 Internal Server Error", &j);
+                }
+            }
+            continue;
+        }
+
+        if method == "POST" && path == "/v1/memory/query" {
+            let q = extract_json_str_after(&body, "\"query\"", 0).map(|x| x.0).unwrap_or_default();
+            let facts = memory.query_active_facts(&q, 8);
+            let fts = memory.query_fts(&q, 8);
+            let facts_json: Vec<String> = facts.iter().map(|s| format!("\"{}\"", json_escape(s))).collect();
+            let fts_json: Vec<String> = fts.iter().map(|s| format!("\"{}\"", json_escape(s))).collect();
+            let j = format!("{{\"facts\":[{}],\"notes\":[{}]}}", facts_json.join(","), fts_json.join(","));
+            write_http_json(&mut stream, "200 OK", &j);
+            continue;
+        }
+
         if method == "POST" && path == "/v1/chat/completions" {
             req_counter += 1;
-            let (sys_msg, user_msg) = extract_chat_messages(&body);
+            let (mut sys_msg, user_msg) = extract_chat_messages(&body);
+            // Retrieve active bi-temporal Ontology SQLite facts (fallback to FTS5 notes)
+            let mut recalled = memory.query_active_facts(&user_msg, 4);
+            if recalled.is_empty() {
+                // Also try matching individual keywords against active relations
+                for kw in user_msg.split(|c: char| !c.is_alphanumeric() && c <= '\u{007F}').filter(|s| s.len() >= 3).take(4) {
+                    recalled.extend(memory.query_active_facts(kw, 2));
+                }
+            }
+            if recalled.is_empty() {
+                recalled = memory.query_fts(&user_msg, 4);
+            }
+            if !recalled.is_empty() {
+                let mem_block = format!("Relevant verified memory:\n- {}", recalled.join("\n- "));
+                sys_msg = Some(match sys_msg {
+                    Some(s) => format!("{}\n\n{}", s, mem_block),
+                    None => mem_block,
+                });
+            }
             let max_tokens = extract_json_usize(&body, "\"max_tokens\"", 256).min(1024);
             let is_stream = extract_json_bool(&body, "\"stream\"");
             let use_pend = if body.contains("\"pend\"") {

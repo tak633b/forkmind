@@ -211,7 +211,7 @@ void *fm_glimmer_create(
         m->p_rms        = g_load_pso(dev, lib, @"forkmind_rmsnorm_bf16");
         m->p_q4_m1      = g_load_pso(dev, lib, @"forkmind_q4_gemv_bf16_vec4");
         m->p_q4_m8      = g_load_pso(dev, lib, @"forkmind_q4_gemm_bf16_m8");
-        m->p_q4_mm      = g_load_pso(dev, lib, @"forkmind_q4_verify_bf16_mma");
+        m->p_q4_mm      = g_load_pso(dev, lib, @"forkmind_q4_verify_bf16_nax");
         m->p_rope_batch = g_load_pso(dev, lib, @"forkmind_rope_bf16_batch");
         m->p_kvw_batch  = g_load_pso(dev, lib, @"forkmind_kv_write_bf16_batch");
         m->p_gqa_batch  = g_load_pso(dev, lib, @"forkmind_gqa_batch_bf16");
@@ -479,7 +479,7 @@ static inline void enc_q4_m(
         [enc setBuffer:lin->b offset:0 atIndex:3];
         [enc setBuffer:y offset:y_off atIndex:4];
         [enc setBytes:&qp length:sizeof(qp) atIndex:5];
-        [enc dispatchThreadgroups:MTLSizeMake((N + 63) / 64, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake((N + 63) / 64, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     }
 }
 

@@ -4,6 +4,7 @@
 mod blood_ffi;
 mod glimmer;
 mod loader;
+mod memory;
 mod photon;
 mod server;
 mod tokenizer;
@@ -277,6 +278,23 @@ mod tests {
             assert!(sched.admit_agent(id, 65_536).is_some());
         }
         assert!(sched.admit_agent(256, 65_536).is_none());
+
+        // Test Rust Native Ontology SQLite + Blood TruthGuard
+        let tmp_db = Path::new("/tmp/forkmind_v4_test_mem.db");
+        let _ = std::fs::remove_file(tmp_db);
+        let mem = memory::OntologyMemory::open(tmp_db).expect("open sqlite memory");
+        // Background unverified fact must be blocked by Blood TruthGuard!
+        assert_eq!(mem.add_fact("Agent", "mode", "hallucinated", true).unwrap(), false);
+        // User-verified bi-temporal fact succeeds and supersedes previous value!
+        assert_eq!(mem.add_fact("Engine", "status", "alpha", false).unwrap(), true);
+        assert_eq!(mem.add_fact("Engine", "status", "production", false).unwrap(), true);
+        let facts = mem.query_active_facts("Engine", 5);
+        assert_eq!(facts.len(), 1);
+        assert!(facts[0].contains("production"));
+        let fts = mem.query_fts("production", 5);
+        assert!(!fts.is_empty());
+        let _ = std::fs::remove_file(tmp_db);
+
         unsafe { blood_ffi::blood_thread_leave() };
     }
 }

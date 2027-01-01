@@ -11,6 +11,7 @@
 //   8. forkmind_gqa_attn_f16    : Fused GQA Single/Multi-Query Attention (Flash-style online softmax)
 //   9. forkmind_argmax_f16      : GPU-side vocabulary argmax
 #include <metal_stdlib>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 using namespace metal;
 
 constant uint MAX_VERIFY_M = 16;
@@ -1306,6 +1307,108 @@ kernel void forkmind_q4_gemm_bf16_m8(
     for (uint m = 0; m < M; ++m) {
         float r = simd_sum(acc[m]);
         if (lane == 0) y[(size_t)m * p.N + n] = bfloat(r);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 14d. Apple M5 NAX (Neural Accelerator) Metal 4.0 Q4 BF16 Verify GEMM
+//      Uses public Metal 4.0 mpp::tensor_ops::matmul2d<16, 64, 64> with
+//      metal::tensor<threadgroup bfloat> and execution_simdgroups<4> (128 threads).
+//      100% compiler-managed M5 NAX tensor layout -> bit-exact, native BF16,
+//      zero FP16 clamp, 1 group_size=64 per K-step!
+// ---------------------------------------------------------------------------
+kernel void forkmind_q4_verify_bf16_nax(
+    device const bfloat*  x       [[buffer(0)]],  // [M, K]
+    device const uint2*   w_q     [[buffer(1)]],  // [N, K/16] (16 x 4-bit per uint2)
+    device const bfloat*  scales  [[buffer(2)]],  // [N, K/64]
+    device const bfloat*  biases  [[buffer(3)]],  // [N, K/64]
+    device bfloat*        y       [[buffer(4)]],  // [M, N]
+    constant QmmParams&   p       [[buffer(5)]],
+    uint                  tile    [[threadgroup_position_in_grid]],
+    uint                  tid     [[thread_index_in_threadgroup]]
+) {
+    uint n_base = tile * 64;
+    if (n_base >= p.N) return;
+
+    uint M = min(p.M, 16u);
+    uint K = p.K;
+    uint k_u2 = K >> 4;
+    uint k_groups = K >> 6;
+
+    // 16 x 64 A_tg (2 KB) + 64 x 64 B_tg (8 KB, stored [N][K] -> transpose_right=true)
+    threadgroup bfloat A_tg[16 * 64];
+    threadgroup bfloat B_tg[64 * 64];
+
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        16, 64, 64, false, true, false,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroups<4>> gemm_op;
+
+    auto tA = metal::tensor<threadgroup bfloat, metal::extents<int, 64, 16>, metal::tensor_inline>(A_tg, metal::extents<int, 64, 16>());
+    auto tB = metal::tensor<threadgroup bfloat, metal::extents<int, 64, 64>, metal::tensor_inline>(B_tg, metal::extents<int, 64, 64>());
+    auto ct_c = gemm_op.get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>();
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < ct_c.get_capacity(); ++i) {
+        if (ct_c.is_valid_element(i)) ct_c[i] = 0.0f;
+    }
+
+    for (uint kb = 0; kb < K; kb += 64) {
+        // 1. Load A_tg[16][64]: 1024 bf16 / 128 threads = 8 bf16/thread (2 x bfloat4)
+        uint a_row = tid >> 3;        // 0..15
+        uint a_col8 = (tid & 7) * 8;  // 0,8,...,56
+        if (a_row < M && (kb + a_col8 + 7) < K) {
+            device const bfloat4* xp = (device const bfloat4*)(x + (size_t)a_row * K + kb + a_col8);
+            *((threadgroup bfloat4*)(A_tg + a_row * 64 + a_col8))     = xp[0];
+            *((threadgroup bfloat4*)(A_tg + a_row * 64 + a_col8 + 4)) = xp[1];
+        } else {
+            for (uint c = 0; c < 8; ++c) {
+                A_tg[a_row * 64 + a_col8 + c] = (a_row < M && (kb + a_col8 + c) < K)
+                    ? x[(size_t)a_row * K + kb + a_col8 + c]
+                    : bfloat(0.0f);
+            }
+        }
+
+        // 2. Dequantize B_tg[64][64]: 64 cols x 64 K = 256 uint2 / 128 threads = 2 uint2/thread!
+        //    Each thread owns 1 row (n_off = tid >> 1 -> 0..63) and half of K (half_k = tid & 1 -> 0 or 32)!
+        uint n_off = tid >> 1;        // 0..63
+        uint k_half = (tid & 1) * 32; // 0 or 32
+        uint n_idx = n_base + n_off;
+        if (n_idx < p.N) {
+            uint g_idx = kb >> 6;
+            float sc = float(scales[(size_t)n_idx * k_groups + g_idx]);
+            float bi = float(biases[(size_t)n_idx * k_groups + g_idx]);
+            uint u2_base = (kb >> 4) + (tid & 1) * 2;
+            uint4 pk = *(const device uint4*)(w_q + (size_t)n_idx * k_u2 + u2_base);
+            threadgroup bfloat* dst = B_tg + n_off * 64 + k_half;
+            #pragma clang loop unroll(full)
+            for (uint w = 0; w < 4; ++w) {
+                uint32_t v = pk[w];
+                #pragma clang loop unroll(full)
+                for (uint b = 0; b < 8; ++b) {
+                    dst[w * 8 + b] = bfloat(fma(float((v >> (b * 4)) & 0xFu), sc, bi));
+                }
+            }
+        } else {
+            threadgroup bfloat* dst = B_tg + n_off * 64 + k_half;
+            for (uint k = 0; k < 32; ++k) dst[k] = bfloat(0.0f);
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        gemm_op.run(tA, tB, ct_c);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // Store ct_c directly via public get_multidimensional_index (zero staging!)
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < ct_c.get_capacity(); ++i) {
+        if (ct_c.is_valid_element(i)) {
+            auto idx = ct_c.get_multidimensional_index(i);
+            uint col = n_base + uint(idx[0]);
+            uint row = uint(idx[1]);
+            if (row < M && col < p.N) {
+                y[(size_t)row * p.N + col] = bfloat(ct_c[i]);
+            }
+        }
     }
 }
 

@@ -39,7 +39,8 @@ fn main() {
     println!("cargo:rustc-link-search=native={}", native_dir.join("lib").display());
     println!("cargo:rustc-link-lib=static=forkmind_blood");
 
-    // 3. Link Apple Metal & Foundation frameworks
+    // 3. Link Apple Metal & Foundation frameworks + system SQLite3 (Ontology Memory)
     println!("cargo:rustc-link-lib=framework=Metal");
     println!("cargo:rustc-link-lib=framework=Foundation");
+    println!("cargo:rustc-link-lib=sqlite3");
 }

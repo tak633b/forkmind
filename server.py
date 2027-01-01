@@ -552,13 +552,21 @@ def make_handler(state: ForkMindState):
                             tool_outputs.append(format_fetched_page(f_res))
 
                     enriched_messages.append({"role": "assistant", "content": round_content})
+                    is_next_final = (round_idx + 2 >= max_rounds)
+                    if is_next_final:
+                        followup_instr = (
+                            "以下はツール実行結果です。これ以上の [[SEARCH:...]] や [[FETCH:...]] コマンドは絶対に出力せず、"
+                            "取得済みの情報だけを根拠としてユーザーに日本語で分かりやすく最終回答を書いてください。"
+                            "情報源のURLは `[タイトル](URL)` で明記してください。\n\n"
+                        )
+                    else:
+                        followup_instr = (
+                            "以下はツール実行結果です。十分な情報があれば追加検索せず、そのままユーザーに日本語で分かりやすく回答してください。"
+                            "情報源のURLは `[タイトル](URL)` で明記してください。\n\n"
+                        )
                     enriched_messages.append({
                         "role": "user",
-                        "content": (
-                            "以下はツール実行結果です。これらを根拠としてユーザーに日本語で分かりやすく回答してください。"
-                            "必要なら追加のツール呼び出しも可能です。情報源のURLは `[タイトル](URL)` で明記してください。\n\n"
-                            + "\n\n".join(tool_outputs)
-                        ),
+                        "content": followup_instr + "\n\n".join(tool_outputs),
                     })
                     continue
 

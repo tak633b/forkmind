@@ -23,7 +23,7 @@ typedef struct { uint32_t hidden_size; float eps; } RmsParams;
 typedef struct { uint32_t hidden_size; float eps; uint32_t add_to_residual; } CenteredRmsParams;
 typedef struct { uint32_t dim; float eps; float scale; } ScalelessRmsParams;
 typedef struct { uint32_t token_id; uint32_t hidden_size; float embed_scale; } EmbedQ4Params;
-typedef struct { uint32_t M; uint32_t hidden_size; float embed_scale; } BatchEmbedParams;
+typedef struct { uint32_t M; uint32_t hidden_size; float embed_scale; uint32_t group_size; } BatchEmbedParams;
 typedef struct { uint32_t num_heads; uint32_t head_dim; uint32_t pos_offset; float theta; } RopeParams;
 typedef struct { uint32_t num_q_heads, num_kv_heads, head_dim, pos, window; float scale; } KvWriteAttnParams;
 typedef struct {
@@ -41,7 +41,8 @@ typedef struct {
     id<MTLBuffer> w;
     id<MTLBuffer> s;
     id<MTLBuffer> b;
-    uint32_t bits; // auto-detected: 4, 6, or 8
+    uint32_t bits;       // auto-detected: 2, 3, 4, 6, or 8
+    uint32_t group_size; // auto-detected: 64 or 128
 } Q4Linear;
 
 typedef struct {
@@ -91,17 +92,24 @@ static inline float bf16_to_f32(uint16_t b) {
     id<MTLDevice> dev;
     id<MTLCommandQueue> queue;
     id<MTLLibrary> lib;
+    bool is_m5;
 
     // Pipelines
+    id<MTLComputePipelineState> p_emb_q2;
+    id<MTLComputePipelineState> p_emb_q3;
     id<MTLComputePipelineState> p_emb_batch;
     id<MTLComputePipelineState> p_emb_q6;
     id<MTLComputePipelineState> p_emb_q8;
     id<MTLComputePipelineState> p_srms;
     id<MTLComputePipelineState> p_crms_batch;
     id<MTLComputePipelineState> p_rms;
+    id<MTLComputePipelineState> p_q2_m1;
+    id<MTLComputePipelineState> p_q3_m1;
     id<MTLComputePipelineState> p_q4_m1;
     id<MTLComputePipelineState> p_q6_m1;
     id<MTLComputePipelineState> p_q8_m1;
+    id<MTLComputePipelineState> p_q2_mm;
+    id<MTLComputePipelineState> p_q3_mm;
     id<MTLComputePipelineState> p_q4_m8;
     id<MTLComputePipelineState> p_q4_mm;
     id<MTLComputePipelineState> p_q6_mm;
@@ -261,20 +269,37 @@ void *fm_glimmer_create(
         m->dev = dev;
         m->queue = queue;
         m->lib = lib;
+        m->is_m5 = ([[dev name] rangeOfString:@"M5"].location != NSNotFound);
 
+        m->p_emb_q2     = g_load_pso(dev, lib, @"forkmind_embed_q2_bf16_batch");
+        m->p_emb_q3     = g_load_pso(dev, lib, @"forkmind_embed_q3_bf16_batch");
         m->p_emb_batch  = g_load_pso(dev, lib, @"forkmind_embed_q4_bf16_batch");
         m->p_emb_q6     = g_load_pso(dev, lib, @"forkmind_embed_q6_bf16_batch");
         m->p_emb_q8     = g_load_pso(dev, lib, @"forkmind_embed_q8_bf16_batch");
         m->p_srms       = g_load_pso(dev, lib, @"forkmind_scaleless_rmsnorm_bf16");
         m->p_crms_batch = g_load_pso(dev, lib, @"forkmind_centered_rmsnorm_bf16_batch");
         m->p_rms        = g_load_pso(dev, lib, @"forkmind_rmsnorm_bf16");
+        m->p_q2_m1      = g_load_pso(dev, lib, @"forkmind_q2_gemv_bf16_vec4");
+        m->p_q3_m1      = g_load_pso(dev, lib, @"forkmind_q3_gemv_bf16_vec4");
         m->p_q4_m1      = g_load_pso(dev, lib, @"forkmind_q4_gemv_bf16_vec4");
         m->p_q6_m1      = g_load_pso(dev, lib, @"forkmind_q6_gemv_bf16_vec4");
         m->p_q8_m1      = g_load_pso(dev, lib, @"forkmind_q8_gemv_bf16_vec4");
-        m->p_q4_m8      = g_load_pso(dev, lib, @"forkmind_q4_verify_bf16_nax_m8");
-        m->p_q4_mm      = g_load_pso(dev, lib, @"forkmind_q4_verify_bf16_nax");
-        m->p_q6_mm      = g_load_pso(dev, lib, @"forkmind_q6_verify_bf16_nax");
-        m->p_q8_mm      = g_load_pso(dev, lib, @"forkmind_q8_verify_bf16_nax");
+        if (m->is_m5) {
+            m->p_q2_mm  = g_load_pso(dev, lib, @"forkmind_q2_verify_bf16_nax");
+            m->p_q3_mm  = g_load_pso(dev, lib, @"forkmind_q3_verify_bf16_nax");
+            m->p_q4_m8  = g_load_pso(dev, lib, @"forkmind_q4_verify_bf16_nax_m8");
+            m->p_q4_mm  = g_load_pso(dev, lib, @"forkmind_q4_verify_bf16_nax");
+            m->p_q6_mm  = g_load_pso(dev, lib, @"forkmind_q6_verify_bf16_nax");
+            m->p_q8_mm  = g_load_pso(dev, lib, @"forkmind_q8_verify_bf16_nax");
+        } else {
+            // M1 / M2 / M3 / M4: use native hardware simdgroup_half8x8 MMA (3-4x faster than NAX emulation!)
+            m->p_q2_mm  = g_load_pso(dev, lib, @"forkmind_q2_verify_bf16_mma");
+            m->p_q3_mm  = g_load_pso(dev, lib, @"forkmind_q3_verify_bf16_mma");
+            m->p_q4_m8  = g_load_pso(dev, lib, @"forkmind_q4_verify_bf16_mma");
+            m->p_q4_mm  = g_load_pso(dev, lib, @"forkmind_q4_verify_bf16_mma");
+            m->p_q6_mm  = g_load_pso(dev, lib, @"forkmind_q6_verify_bf16_nax");
+            m->p_q8_mm  = g_load_pso(dev, lib, @"forkmind_q8_verify_bf16_mma");
+        }
         m->p_rope_batch = g_load_pso(dev, lib, @"forkmind_rope_bf16_batch");
         m->p_kvw_batch  = g_load_pso(dev, lib, @"forkmind_kv_write_bf16_batch");
         m->p_gqa_batch  = g_load_pso(dev, lib, @"forkmind_gqa_batch_bf16");
@@ -348,10 +373,17 @@ void *fm_glimmer_create(
     }
 }
 
-static inline uint32_t detect_qbits(size_t w_len, size_t s_len) {
-    if (s_len == 0) return 4;
-    uint32_t b = (uint32_t)((w_len + s_len * 2) / (s_len * 4));
-    return (b == 6 || b == 8) ? b : 4;
+static inline void detect_qbits_gs(size_t w_len, size_t s_len, uint32_t K, uint32_t N, uint32_t *out_bits, uint32_t *out_gs) {
+    uint64_t total_elems = (uint64_t)N * (uint64_t)K;
+    if (s_len == 0 || total_elems == 0) {
+        *out_bits = 4;
+        *out_gs = 64;
+        return;
+    }
+    uint32_t b = (uint32_t)((w_len * 8ULL + total_elems / 2ULL) / total_elems);
+    uint32_t gs = (uint32_t)((total_elems * 2ULL + s_len / 2ULL) / s_len);
+    *out_bits = (b == 2 || b == 3 || b == 4 || b == 6 || b == 8) ? b : 4;
+    *out_gs   = (gs == 128) ? 128 : 64;
 }
 
 void fm_glimmer_set_global(
@@ -365,12 +397,12 @@ void fm_glimmer_set_global(
         m->embed_tokens.w = mk_priv_buf(m->dev, m->queue, ew, ew_len);
         m->embed_tokens.s = mk_priv_buf(m->dev, m->queue, es, es_len);
         m->embed_tokens.b = mk_priv_buf(m->dev, m->queue, eb, eb_len);
-        m->embed_tokens.bits = detect_qbits(ew_len, es_len);
+        detect_qbits_gs(ew_len, es_len, m->hidden_size, m->vocab_size, &m->embed_tokens.bits, &m->embed_tokens.group_size);
         m->final_norm     = mk_priv_buf(m->dev, m->queue, fn, fn_len);
         m->lm_head.w      = mk_priv_buf(m->dev, m->queue, lw, lw_len);
         m->lm_head.s      = mk_priv_buf(m->dev, m->queue, ls, ls_len);
         m->lm_head.b      = mk_priv_buf(m->dev, m->queue, lb, lb_len);
-        m->lm_head.bits   = detect_qbits(lw_len, ls_len);
+        detect_qbits_gs(lw_len, ls_len, m->hidden_size, m->vocab_size, &m->lm_head.bits, &m->lm_head.group_size);
     }
 }
 
@@ -381,22 +413,26 @@ void fm_glimmer_set_layer_proj(
     @autoreleasepool {
         FmGlimmerObj *m = (__bridge FmGlimmerObj *)handle;
         GlimmerLayer *L = &m->layers[layer_idx];
+        uint32_t H = m->hidden_size, FFN = m->ffn_size;
+        uint32_t q_dim = m->num_q_heads * m->head_dim;
+        uint32_t kv_dim = m->num_kv_heads * m->head_dim;
         Q4Linear *dst = NULL;
+        uint32_t K = H, N = H;
         switch (proj_kind) {
-            case 0: dst = &L->q; break;
-            case 1: dst = &L->k; break;
-            case 2: dst = &L->v; break;
-            case 3: dst = &L->o; break;
-            case 4: dst = &L->attn_gate; break;
-            case 5: dst = &L->mlp_gate; break;
-            case 6: dst = &L->mlp_up; break;
-            case 7: dst = &L->mlp_down; break;
+            case 0: dst = &L->q;         K = H;   N = q_dim;  break;
+            case 1: dst = &L->k;         K = H;   N = kv_dim; break;
+            case 2: dst = &L->v;         K = H;   N = kv_dim; break;
+            case 3: dst = &L->o;         K = q_dim; N = H;    break;
+            case 4: dst = &L->attn_gate; K = H;   N = q_dim;  break;
+            case 5: dst = &L->mlp_gate;  K = H;   N = FFN;    break;
+            case 6: dst = &L->mlp_up;    K = H;   N = FFN;    break;
+            case 7: dst = &L->mlp_down;  K = FFN; N = H;      break;
             default: return;
         }
         dst->w = mk_priv_buf(m->dev, m->queue, w, w_len);
         dst->s = mk_priv_buf(m->dev, m->queue, s, s_len);
         dst->b = mk_priv_buf(m->dev, m->queue, b, b_len);
-        dst->bits = detect_qbits(w_len, s_len);
+        detect_qbits_gs(w_len, s_len, K, N, &dst->bits, &dst->group_size);
     }
 }
 
@@ -464,7 +500,7 @@ void fm_dflash_set_global(
         m->df_fc.w        = mk_priv_buf(m->dev, m->queue, fc_w, fc_wl);
         m->df_fc.s        = mk_priv_buf(m->dev, m->queue, fc_s, fc_sl);
         m->df_fc.b        = mk_priv_buf(m->dev, m->queue, fc_b, fc_bl);
-        m->df_fc.bits     = detect_qbits(fc_wl, fc_sl);
+        detect_qbits_gs(fc_wl, fc_sl, FM_DFLASH_LAYERS * m->hidden_size, m->hidden_size, &m->df_fc.bits, &m->df_fc.group_size);
         m->df_hidden_norm = mk_priv_buf(m->dev, m->queue, hnorm, hnorm_l);
         m->df_final_norm  = mk_priv_buf(m->dev, m->queue, fnorm, fnorm_l);
         m->df_sel_hproj   = mk_priv_buf(m->dev, m->queue, hproj, hproj_l);
@@ -483,21 +519,25 @@ void fm_dflash_set_layer_proj(
     @autoreleasepool {
         FmGlimmerObj *m = (__bridge FmGlimmerObj *)handle;
         DFlashLayer *L = &m->df_layers[layer_idx];
+        uint32_t H = m->hidden_size, FFN = m->ffn_size;
+        uint32_t q_dim = m->num_q_heads * m->head_dim;
+        uint32_t df_kv_dim = m->df_num_kv_heads * m->head_dim;
         Q4Linear *dst = NULL;
+        uint32_t K = H, N = H;
         switch (proj_kind) {
-            case 0: dst = &L->q; break;
-            case 1: dst = &L->k; break;
-            case 2: dst = &L->v; break;
-            case 3: dst = &L->o; break;
-            case 4: dst = &L->mlp_gate; break;
-            case 5: dst = &L->mlp_up; break;
-            case 6: dst = &L->mlp_down; break;
+            case 0: dst = &L->q;        K = H;   N = q_dim;     break;
+            case 1: dst = &L->k;        K = H;   N = df_kv_dim; break;
+            case 2: dst = &L->v;        K = H;   N = df_kv_dim; break;
+            case 3: dst = &L->o;        K = q_dim; N = H;       break;
+            case 4: dst = &L->mlp_gate; K = H;   N = FFN;       break;
+            case 5: dst = &L->mlp_up;   K = H;   N = FFN;       break;
+            case 6: dst = &L->mlp_down; K = FFN; N = H;         break;
             default: return;
         }
         dst->w = mk_priv_buf(m->dev, m->queue, w, wl);
         dst->s = mk_priv_buf(m->dev, m->queue, s, sl);
         dst->b = mk_priv_buf(m->dev, m->queue, b, bl);
-        dst->bits = detect_qbits(wl, sl);
+        detect_qbits_gs(wl, sl, K, N, &dst->bits, &dst->group_size);
     }
 }
 
@@ -529,8 +569,9 @@ void fm_glimmer_finalize_fusion(void *handle) {
         FmGlimmerObj *m = (__bridge FmGlimmerObj *)handle;
         for (uint32_t l = 0; l < m->num_layers; ++l) {
             GlimmerLayer *L = &m->layers[l];
-            // Fuse Q + K + V + AttnGate into 1 GPU-Private Q4Linear (saves 3 dispatches/layer & eliminates idle cores!)
-            if (L->q.bits == L->k.bits && L->q.bits == L->v.bits && L->q.bits == L->attn_gate.bits) {
+            // Fuse Q + K + V + AttnGate into 1 GPU-Private Q4Linear (when same bit-width AND group_size!)
+            if (L->q.bits == L->k.bits && L->q.bits == L->v.bits && L->q.bits == L->attn_gate.bits &&
+                L->q.group_size == L->k.group_size && L->q.group_size == L->v.group_size && L->q.group_size == L->attn_gate.group_size) {
                 id<MTLBuffer> ws[4] = { L->q.w, L->k.w, L->v.w, L->attn_gate.w };
                 id<MTLBuffer> ss[4] = { L->q.s, L->k.s, L->v.s, L->attn_gate.s };
                 id<MTLBuffer> bs[4] = { L->q.b, L->k.b, L->v.b, L->attn_gate.b };
@@ -538,14 +579,15 @@ void fm_glimmer_finalize_fusion(void *handle) {
                 L->qkvg.s = concat_priv_bufs(m->dev, m->queue, ss, 4);
                 L->qkvg.b = concat_priv_bufs(m->dev, m->queue, bs, 4);
                 L->qkvg.bits = L->q.bits;
+                L->qkvg.group_size = L->q.group_size;
                 L->has_fused_qkvg = true;
                 L->q.w = nil; L->q.s = nil; L->q.b = nil;
                 L->k.w = nil; L->k.s = nil; L->k.b = nil;
                 L->v.w = nil; L->v.s = nil; L->v.b = nil;
                 L->attn_gate.w = nil; L->attn_gate.s = nil; L->attn_gate.b = nil;
             }
-            // Fuse MLP Gate + Up into 1 GPU-Private Q4Linear (saves 1 dispatch/layer & halves b_norm reads!)
-            if (L->mlp_gate.bits == L->mlp_up.bits) {
+            // Fuse MLP Gate + Up into 1 GPU-Private Q4Linear (when same bit-width AND group_size!)
+            if (L->mlp_gate.bits == L->mlp_up.bits && L->mlp_gate.group_size == L->mlp_up.group_size) {
                 id<MTLBuffer> ws[2] = { L->mlp_gate.w, L->mlp_up.w };
                 id<MTLBuffer> ss[2] = { L->mlp_gate.s, L->mlp_up.s };
                 id<MTLBuffer> bs[2] = { L->mlp_gate.b, L->mlp_up.b };
@@ -553,6 +595,7 @@ void fm_glimmer_finalize_fusion(void *handle) {
                 L->mlp_gate_up.s = concat_priv_bufs(m->dev, m->queue, ss, 2);
                 L->mlp_gate_up.b = concat_priv_bufs(m->dev, m->queue, bs, 2);
                 L->mlp_gate_up.bits = L->mlp_gate.bits;
+                L->mlp_gate_up.group_size = L->mlp_gate.group_size;
                 L->has_fused_mlp = true;
                 L->mlp_gate.w = nil; L->mlp_gate.s = nil; L->mlp_gate.b = nil;
                 L->mlp_up.w = nil;   L->mlp_up.s = nil;   L->mlp_up.b = nil;
@@ -562,7 +605,8 @@ void fm_glimmer_finalize_fusion(void *handle) {
         if (m->has_dflash) {
             for (uint32_t l = 0; l < m->df_num_layers; ++l) {
                 DFlashLayer *DL = &m->df_layers[l];
-                if (DL->q.w && DL->k.w && DL->v.w && DL->q.bits == DL->k.bits && DL->q.bits == DL->v.bits) {
+                if (DL->q.w && DL->k.w && DL->v.w && DL->q.bits == DL->k.bits && DL->q.bits == DL->v.bits &&
+                    DL->q.group_size == DL->k.group_size && DL->q.group_size == DL->v.group_size) {
                     id<MTLBuffer> ws[3] = { DL->q.w, DL->k.w, DL->v.w };
                     id<MTLBuffer> ss[3] = { DL->q.s, DL->k.s, DL->v.s };
                     id<MTLBuffer> bs[3] = { DL->q.b, DL->k.b, DL->v.b };
@@ -570,11 +614,13 @@ void fm_glimmer_finalize_fusion(void *handle) {
                     DL->qkv.s = concat_priv_bufs(m->dev, m->queue, ss, 3);
                     DL->qkv.b = concat_priv_bufs(m->dev, m->queue, bs, 3);
                     DL->qkv.bits = DL->q.bits;
+                    DL->qkv.group_size = DL->q.group_size;
                     DL->has_fused_qkv = true;
                     // Keep DL->k and DL->v for enc_dflash_ingest_ctx; release DL->q
                     DL->q.w = nil; DL->q.s = nil; DL->q.b = nil;
                 }
-                if (DL->mlp_gate.w && DL->mlp_up.w && DL->mlp_gate.bits == DL->mlp_up.bits) {
+                if (DL->mlp_gate.w && DL->mlp_up.w && DL->mlp_gate.bits == DL->mlp_up.bits &&
+                    DL->mlp_gate.group_size == DL->mlp_up.group_size) {
                     id<MTLBuffer> ws[2] = { DL->mlp_gate.w, DL->mlp_up.w };
                     id<MTLBuffer> ss[2] = { DL->mlp_gate.s, DL->mlp_up.s };
                     id<MTLBuffer> bs[2] = { DL->mlp_gate.b, DL->mlp_up.b };
@@ -582,6 +628,7 @@ void fm_glimmer_finalize_fusion(void *handle) {
                     DL->mlp_gate_up.s = concat_priv_bufs(m->dev, m->queue, ss, 2);
                     DL->mlp_gate_up.b = concat_priv_bufs(m->dev, m->queue, bs, 2);
                     DL->mlp_gate_up.bits = DL->mlp_gate.bits;
+                    DL->mlp_gate_up.group_size = DL->mlp_gate.group_size;
                     DL->has_fused_mlp = true;
                     DL->mlp_gate.w = nil; DL->mlp_gate.s = nil; DL->mlp_gate.b = nil;
                     DL->mlp_up.w = nil;   DL->mlp_up.s = nil;   DL->mlp_up.b = nil;
@@ -607,9 +654,15 @@ static inline void enc_embed_m(
     uint32_t M
 ) {
     uint32_t H = m->hidden_size;
-    BatchEmbedParams ep = { M, H, 1.0f };
+    BatchEmbedParams ep = { M, H, 1.0f, m->embed_tokens.group_size };
     uint32_t threads_x = H / 8;
-    if (m->embed_tokens.bits == 6) {
+    if (m->embed_tokens.bits == 2) {
+        [enc setComputePipelineState:m->p_emb_q2];
+        threads_x = H / 16;
+    } else if (m->embed_tokens.bits == 3) {
+        [enc setComputePipelineState:m->p_emb_q3];
+        threads_x = H / 8;
+    } else if (m->embed_tokens.bits == 6) {
         [enc setComputePipelineState:m->p_emb_q6];
         threads_x = H / 4;
     } else if (m->embed_tokens.bits == 8) {
@@ -635,9 +688,27 @@ static inline void enc_q4_m(
     id<MTLBuffer> y, NSUInteger y_off,
     uint32_t M, uint32_t K, uint32_t N
 ) {
-    QmmParams qp = { M, K, N, 64 };
+    QmmParams qp = { M, K, N, lin->group_size ? lin->group_size : 64 };
     if (M == 1) {
-        if (lin->bits == 6) {
+        if (lin->bits == 2) {
+            [enc setComputePipelineState:m->p_q2_m1];
+            [enc setBuffer:x offset:x_off atIndex:0];
+            [enc setBuffer:lin->w offset:0 atIndex:1];
+            [enc setBuffer:lin->s offset:0 atIndex:2];
+            [enc setBuffer:lin->b offset:0 atIndex:3];
+            [enc setBuffer:y offset:y_off atIndex:4];
+            [enc setBytes:&qp length:sizeof(qp) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake((N + 7) / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        } else if (lin->bits == 3) {
+            [enc setComputePipelineState:m->p_q3_m1];
+            [enc setBuffer:x offset:x_off atIndex:0];
+            [enc setBuffer:lin->w offset:0 atIndex:1];
+            [enc setBuffer:lin->s offset:0 atIndex:2];
+            [enc setBuffer:lin->b offset:0 atIndex:3];
+            [enc setBuffer:y offset:y_off atIndex:4];
+            [enc setBytes:&qp length:sizeof(qp) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake((N + 3) / 4, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        } else if (lin->bits == 6) {
             [enc setComputePipelineState:m->p_q6_m1];
             [enc setBuffer:x offset:x_off atIndex:0];
             [enc setBuffer:lin->w offset:0 atIndex:1];
@@ -665,6 +736,29 @@ static inline void enc_q4_m(
             [enc setBytes:&qp length:sizeof(qp) atIndex:5];
             [enc dispatchThreadgroups:MTLSizeMake((N + 7) / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         }
+    } else if (!m->is_m5 && (lin->bits == 2 || lin->bits == 3 || lin->bits == 4 || lin->bits == 8)) {
+        id<MTLComputePipelineState> pso = (lin->bits == 2) ? m->p_q2_mm
+                                        : (lin->bits == 3) ? m->p_q3_mm
+                                        : (lin->bits == 8) ? m->p_q8_mm
+                                                           : m->p_q4_mm;
+        [enc setComputePipelineState:pso];
+        [enc setBuffer:x offset:x_off atIndex:0];
+        [enc setBuffer:lin->w offset:0 atIndex:1];
+        [enc setBuffer:lin->s offset:0 atIndex:2];
+        [enc setBuffer:lin->b offset:0 atIndex:3];
+        [enc setBuffer:y offset:y_off atIndex:4];
+        [enc setBytes:&qp length:sizeof(qp) atIndex:5];
+        [enc dispatchThreadgroups:MTLSizeMake((N + 63) / 64, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    } else if (lin->bits == 2 || lin->bits == 3) {
+        id<MTLComputePipelineState> pso = (lin->bits == 2) ? m->p_q2_mm : m->p_q3_mm;
+        [enc setComputePipelineState:pso];
+        [enc setBuffer:x offset:x_off atIndex:0];
+        [enc setBuffer:lin->w offset:0 atIndex:1];
+        [enc setBuffer:lin->s offset:0 atIndex:2];
+        [enc setBuffer:lin->b offset:0 atIndex:3];
+        [enc setBuffer:y offset:y_off atIndex:4];
+        [enc setBytes:&qp length:sizeof(qp) atIndex:5];
+        [enc dispatchThreadgroups:MTLSizeMake((N + 31) / 32, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
     } else if (lin->bits == 4) {
         [enc setComputePipelineState:(M <= 8) ? m->p_q4_m8 : m->p_q4_mm];
         [enc setBuffer:x offset:x_off atIndex:0];
@@ -683,7 +777,7 @@ static inline void enc_q4_m(
         [enc setBuffer:lin->b offset:0 atIndex:3];
         [enc setBuffer:y offset:y_off atIndex:4];
         [enc setBytes:&qp length:sizeof(qp) atIndex:5];
-        [enc dispatchThreadgroups:MTLSizeMake((N + 31) / 32, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake((N + 63) / 64, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     }
 }
 

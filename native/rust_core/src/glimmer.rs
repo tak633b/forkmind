@@ -128,6 +128,47 @@ fn open_shards(dir: &Path) -> Vec<MmapSafeTensors> {
         .collect()
 }
 
+enum TensorView {
+    Borrowed(*const c_void, usize),
+    Owned(Vec<u16>),
+}
+
+impl TensorView {
+    fn as_ptr_len(&self) -> (*const c_void, usize) {
+        match self {
+            TensorView::Borrowed(p, l) => (*p, *l),
+            TensorView::Owned(v) => (v.as_ptr() as *const c_void, v.len() * 2),
+        }
+    }
+}
+
+#[inline]
+fn f16_bits_to_bf16_bits(h: u16) -> u16 {
+    let sign = ((h >> 15) as u32) << 31;
+    let exp = ((h >> 10) & 0x1F) as u32;
+    let mant = (h & 0x03FF) as u32;
+    let f32_bits = if exp == 0 {
+        if mant == 0 {
+            sign
+        } else {
+            let mut m = mant;
+            let mut e: i32 = -14;
+            while (m & 0x0400) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            m &= 0x03FF;
+            sign | (((e + 127) as u32) << 23) | (m << 13)
+        }
+    } else if exp == 31 {
+        sign | (0xFFu32 << 23) | (mant << 13)
+    } else {
+        sign | ((exp + 112) << 23) | (mant << 13)
+    };
+    let rounding = 0x7FFFu32 + ((f32_bits >> 16) & 1);
+    (f32_bits.wrapping_add(rounding) >> 16) as u16
+}
+
 fn find_tensor_any(shards: &[MmapSafeTensors], keys: &[&str]) -> (*const c_void, usize) {
     for &key in keys {
         for sh in shards {
@@ -142,6 +183,33 @@ fn find_tensor_any(shards: &[MmapSafeTensors], keys: &[&str]) -> (*const c_void,
 
 fn find_tensor(shards: &[MmapSafeTensors], key: &str) -> (*const c_void, usize) {
     find_tensor_any(shards, &[key])
+}
+
+/// Loads a floating-point tensor (scales, biases, norms) as BF16, automatically converting
+/// IEEE-754 F16 -> BF16 once at load time (for F16 mixed-precision MLX models like oQe-9.2G).
+fn find_tensor_bf16_any(shards: &[MmapSafeTensors], keys: &[&str]) -> TensorView {
+    for &key in keys {
+        for sh in shards {
+            if let Some(sp) = sh.get(key) {
+                let ptr = unsafe { sh.base_ptr().add(sp.data_start) };
+                if !sp.is_f16 {
+                    return TensorView::Borrowed(ptr as *const c_void, sp.byte_len);
+                }
+                let n = sp.byte_len / 2;
+                let src = unsafe { std::slice::from_raw_parts(ptr as *const u16, n) };
+                let mut dst = Vec::with_capacity(n);
+                for &h in src {
+                    dst.push(f16_bits_to_bf16_bits(h));
+                }
+                return TensorView::Owned(dst);
+            }
+        }
+    }
+    panic!("Missing required tensor in SafeTensors shards: {:?}", keys);
+}
+
+fn find_tensor_bf16(shards: &[MmapSafeTensors], key: &str) -> TensorView {
+    find_tensor_bf16_any(shards, &[key])
 }
 
 pub struct GenerateStats {
@@ -195,12 +263,17 @@ impl GlimmerEngine {
         assert!(!handle.is_null(), "fm_glimmer_create failed");
 
         let (ew, ewl) = find_tensor(&shards, "language_model.model.embed_tokens.weight");
-        let (es, esl) = find_tensor(&shards, "language_model.model.embed_tokens.scales");
-        let (eb, ebl) = find_tensor(&shards, "language_model.model.embed_tokens.biases");
-        let (fnw, fnl) = find_tensor(&shards, "language_model.model.norm.weight");
+        let es_v = find_tensor_bf16(&shards, "language_model.model.embed_tokens.scales");
+        let eb_v = find_tensor_bf16(&shards, "language_model.model.embed_tokens.biases");
+        let fnw_v = find_tensor_bf16(&shards, "language_model.model.norm.weight");
         let (lw, lwl) = find_tensor_any(&shards, &["lm_head.weight", "language_model.lm_head.weight"]);
-        let (ls, lsl) = find_tensor_any(&shards, &["lm_head.scales", "language_model.lm_head.scales"]);
-        let (lb, lbl) = find_tensor_any(&shards, &["lm_head.biases", "language_model.lm_head.biases"]);
+        let ls_v = find_tensor_bf16_any(&shards, &["lm_head.scales", "language_model.lm_head.scales"]);
+        let lb_v = find_tensor_bf16_any(&shards, &["lm_head.biases", "language_model.lm_head.biases"]);
+        let (es, esl) = es_v.as_ptr_len();
+        let (eb, ebl) = eb_v.as_ptr_len();
+        let (fnw, fnl) = fnw_v.as_ptr_len();
+        let (ls, lsl) = ls_v.as_ptr_len();
+        let (lb, lbl) = lb_v.as_ptr_len();
         unsafe {
             fm_glimmer_set_global(handle, ew, ewl, es, esl, eb, ebl, fnw, fnl, lw, lwl, ls, lsl, lb, lbl);
         }
@@ -225,17 +298,19 @@ impl GlimmerEngine {
         for l in 0..52u32 {
             for (pk, pname) in proj_names.iter().enumerate() {
                 let (w, wl) = find_tensor(&shards, &format!("language_model.model.layers.{}.{}.weight", l, pname));
-                let (s, sl) = find_tensor(&shards, &format!("language_model.model.layers.{}.{}.scales", l, pname));
-                let (b, bl) = find_tensor(&shards, &format!("language_model.model.layers.{}.{}.biases", l, pname));
+                let s_v = find_tensor_bf16(&shards, &format!("language_model.model.layers.{}.{}.scales", l, pname));
+                let b_v = find_tensor_bf16(&shards, &format!("language_model.model.layers.{}.{}.biases", l, pname));
+                let (s, sl) = s_v.as_ptr_len();
+                let (b, bl) = b_v.as_ptr_len();
                 unsafe { fm_glimmer_set_layer_proj(handle, l, pk as u32, w, wl, s, sl, b, bl) };
             }
             for (nk, nname) in norm_names.iter().enumerate() {
-                let (w, wl) = find_tensor(&shards, &format!("language_model.model.layers.{}.{}", l, nname));
-                unsafe { fm_glimmer_set_layer_norm(handle, l, nk as u32, w, wl) };
+                let n_v = find_tensor_bf16(&shards, &format!("language_model.model.layers.{}.{}", l, nname));
+                let (nw, nwl) = n_v.as_ptr_len();
+                unsafe { fm_glimmer_set_layer_norm(handle, l, nk as u32, nw, nwl) };
             }
         }
         drop(shards);
-        unsafe { fm_glimmer_finalize_fusion(handle) };
 
         let mut has_dflash = false;
         if let Some(ddir) = draft_dir {
@@ -293,6 +368,7 @@ impl GlimmerEngine {
             drop(dshards);
             has_dflash = true;
         }
+        unsafe { fm_glimmer_finalize_fusion(handle) };
 
         println!(
             "[ForkMind v4 Native] Loaded 52L 30B Q4{} into Metal 4 in {:.2}s",

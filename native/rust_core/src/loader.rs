@@ -10,6 +10,7 @@ use std::path::Path;
 pub struct TensorSpan {
     pub data_start: usize, // byte offset from start of mmap file
     pub byte_len: usize,
+    pub is_f16: bool,
 }
 
 #[derive(Debug)]
@@ -130,11 +131,13 @@ fn parse_safetensors_offsets(hdr: &str, data_base: usize) -> HashMap<String, Ten
                                         if let (Ok(s0), Ok(s1)) =
                                             (a.trim().parse::<usize>(), b.trim().parse::<usize>())
                                         {
+                                            let is_f16 = hdr[open_brace..pos].contains("\"F16\"");
                                             map.insert(
                                                 name.to_string(),
                                                 TensorSpan {
                                                     data_start: data_base + s0,
                                                     byte_len: s1.saturating_sub(s0),
+                                                    is_f16,
                                                 },
                                             );
                                         }

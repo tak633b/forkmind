@@ -1072,8 +1072,9 @@ kernel void forkmind_q4_gemv_bf16_vec4(
     if (n0 >= p.N) return;
     bool has_n1 = (n0 + 1) < p.N;
 
+    uint g_shift = (p.group_size == 128) ? 7u : 6u;
     uint k_u4  = p.K >> 5;  // K / 32
-    uint k_grp = p.K >> 6;  // K / 64
+    uint k_grp = p.K >> g_shift;
 
     device const uint4*  w0_row = w_q + (size_t)n0 * k_u4;
     device const bfloat* s0_row = scales + (size_t)n0 * k_grp;
@@ -1087,7 +1088,7 @@ kernel void forkmind_q4_gemv_bf16_vec4(
     float acc1 = 0.0f;
 
     for (uint idx = lane; idx < k_u4; idx += 32) {
-        uint g_idx = idx >> 1;
+        uint g_idx = (idx << 5) >> g_shift;
         uint4 pk0 = w0_row[idx];
         float sc0 = float(s0_row[g_idx]);
         float bi0 = float(b0_row[g_idx]);
@@ -1240,8 +1241,9 @@ kernel void forkmind_q4_verify_bf16_mma(
 
     uint M = min(p.M, 16u);
     uint K = p.K;
+    uint g_shift = (p.group_size == 128) ? 7u : 6u;
     uint k_u2 = K >> 4;     // K / 16
-    uint k_groups = K >> 6; // K / 64
+    uint k_groups = K >> g_shift;
 
     threadgroup half X_tile[16 * 64]; // 2 KB
     threadgroup half W_tile[64 * 64]; // 8 KB (total 10 KB)
@@ -1272,7 +1274,7 @@ kernel void forkmind_q4_verify_bf16_mma(
         uint n_idx = n_base + w_col;
         uint k_u2_idx = (kb >> 4) + w_sub;
         if (n_idx < p.N && k_u2_idx < k_u2) {
-            uint g_idx = kb >> 6;
+            uint g_idx = kb >> g_shift;
             half sc = half(float(scales[(size_t)n_idx * k_groups + g_idx]));
             half bi = half(float(biases[(size_t)n_idx * k_groups + g_idx]));
             uint2 pk = w_q[(size_t)n_idx * k_u2 + k_u2_idx];
@@ -1327,6 +1329,259 @@ kernel void forkmind_q4_verify_bf16_mma(
         if (n_base + c < p.N) {
             y[(size_t)r * p.N + n_base + c] = bfloat(out_stage[r * 64 + c]);
         }
+    }
+}
+
+// Hardware simdgroup_half8x8 MMA for M1/M2/M3/M4: 2-bit (BN=64, BK=64, 256 threads)
+kernel void forkmind_q2_verify_bf16_mma(
+    device const bfloat*   x       [[buffer(0)]],
+    device const uint32_t* w_q     [[buffer(1)]],  // [N, K/16] (16 x 2-bit per uint32)
+    device const bfloat*   scales  [[buffer(2)]],
+    device const bfloat*   biases  [[buffer(3)]],
+    device bfloat*         y       [[buffer(4)]],
+    constant QmmParams&    p       [[buffer(5)]],
+    uint                   gid_x   [[threadgroup_position_in_grid]],
+    uint                   sg_id   [[simdgroup_index_in_threadgroup]],
+    uint                   tid     [[thread_index_in_threadgroup]]
+) {
+    uint n_base = gid_x * 64;
+    if (n_base >= p.N) return;
+    uint M = min(p.M, 16u);
+    uint K = p.K;
+    uint g_shift = (p.group_size == 128) ? 7u : 6u;
+    uint k_w = K >> 4;
+    uint k_groups = K >> g_shift;
+
+    threadgroup half X_tile[16 * 64];
+    threadgroup half W_tile[64 * 64];
+    simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    bool two_row_tiles = (M > 8);
+
+    for (uint kb = 0; kb < K; kb += 64) {
+        uint x_row = tid >> 4;
+        uint x_col4 = (tid & 15) * 4;
+        if (x_row < M && (kb + x_col4 + 3) < K) {
+            device const bfloat4* xp = (device const bfloat4*)(x + (size_t)x_row * K + kb + x_col4);
+            *((threadgroup half4*)(X_tile + x_row * 64 + x_col4)) = half4(clamp(float4(*xp), -65000.0f, 65000.0f));
+        } else {
+            for (uint c = 0; c < 4; ++c) X_tile[x_row * 64 + x_col4 + c] = half(0.0h);
+        }
+
+        uint w_col = tid >> 2;
+        uint w_sub = tid & 3;
+        uint n_idx = n_base + w_col;
+        uint k_off = w_sub * 16;
+        if (n_idx < p.N) {
+            uint g_idx = kb >> g_shift;
+            half sc = half(float(scales[(size_t)n_idx * k_groups + g_idx]));
+            half bi = half(float(biases[(size_t)n_idx * k_groups + g_idx]));
+            uint32_t pk = w_q[(size_t)n_idx * k_w + (kb >> 4) + w_sub];
+            #pragma clang loop unroll(full)
+            for (uint b = 0; b < 16; ++b) {
+                W_tile[(k_off + b) * 64 + w_col] = fma(half((pk >> (b * 2)) & 3u), sc, bi);
+            }
+        } else {
+            #pragma clang loop unroll(full)
+            for (uint b = 0; b < 16; ++b) W_tile[(k_off + b) * 64 + w_col] = half(0.0h);
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint sg_col = sg_id * 8;
+        #pragma clang loop unroll(full)
+        for (uint kk = 0; kk < 64; kk += 8) {
+            simdgroup_half8x8 mat_b, mat_a0;
+            simdgroup_load(mat_b, W_tile + kk * 64 + sg_col, 64);
+            simdgroup_load(mat_a0, X_tile + kk, 64);
+            simdgroup_multiply_accumulate(acc0, mat_a0, mat_b, acc0);
+            if (two_row_tiles) {
+                simdgroup_half8x8 mat_a1;
+                simdgroup_load(mat_a1, X_tile + 8 * 64 + kk, 64);
+                simdgroup_multiply_accumulate(acc1, mat_a1, mat_b, acc1);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    threadgroup float out_stage[16 * 64];
+    uint sg_col = sg_id * 8;
+    simdgroup_store(acc0, out_stage + sg_col, 64);
+    if (two_row_tiles) simdgroup_store(acc1, out_stage + 8 * 64 + sg_col, 64);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint idx = tid; idx < M * 64; idx += 256) {
+        uint r = idx >> 6, c = idx & 63;
+        if (n_base + c < p.N) y[(size_t)r * p.N + n_base + c] = bfloat(out_stage[r * 64 + c]);
+    }
+}
+
+// Hardware simdgroup_half8x8 MMA for M1/M2/M3/M4: 3-bit (BN=64, BK=64, 256 threads)
+kernel void forkmind_q3_verify_bf16_mma(
+    device const bfloat*   x       [[buffer(0)]],
+    device const uchar*    w_q     [[buffer(1)]],  // [N, K * 3 / 8]
+    device const bfloat*   scales  [[buffer(2)]],
+    device const bfloat*   biases  [[buffer(3)]],
+    device bfloat*         y       [[buffer(4)]],
+    constant QmmParams&    p       [[buffer(5)]],
+    uint                   gid_x   [[threadgroup_position_in_grid]],
+    uint                   sg_id   [[simdgroup_index_in_threadgroup]],
+    uint                   tid     [[thread_index_in_threadgroup]]
+) {
+    uint n_base = gid_x * 64;
+    if (n_base >= p.N) return;
+    uint M = min(p.M, 16u);
+    uint K = p.K;
+    uint g_shift = (p.group_size == 128) ? 7u : 6u;
+    uint k_bytes = (K >> 3) * 3;
+    uint k_groups = K >> g_shift;
+
+    threadgroup half X_tile[16 * 64];
+    threadgroup half W_tile[64 * 64];
+    simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    bool two_row_tiles = (M > 8);
+
+    for (uint kb = 0; kb < K; kb += 64) {
+        uint x_row = tid >> 4;
+        uint x_col4 = (tid & 15) * 4;
+        if (x_row < M && (kb + x_col4 + 3) < K) {
+            device const bfloat4* xp = (device const bfloat4*)(x + (size_t)x_row * K + kb + x_col4);
+            *((threadgroup half4*)(X_tile + x_row * 64 + x_col4)) = half4(clamp(float4(*xp), -65000.0f, 65000.0f));
+        } else {
+            for (uint c = 0; c < 4; ++c) X_tile[x_row * 64 + x_col4 + c] = half(0.0h);
+        }
+
+        uint w_col = tid >> 2;
+        uint w_sub = tid & 3;
+        uint n_idx = n_base + w_col;
+        uint k_off = w_sub * 16;
+        if (n_idx < p.N) {
+            uint g_idx = kb >> g_shift;
+            half sc = half(float(scales[(size_t)n_idx * k_groups + g_idx]));
+            half bi = half(float(biases[(size_t)n_idx * k_groups + g_idx]));
+            device const uchar* wp = w_q + (size_t)n_idx * k_bytes + (kb >> 3) * 3 + w_sub * 6;
+            uint32_t u0 = uint32_t(wp[0]) | (uint32_t(wp[1]) << 8) | (uint32_t(wp[2]) << 16);
+            uint32_t u1 = uint32_t(wp[3]) | (uint32_t(wp[4]) << 8) | (uint32_t(wp[5]) << 16);
+            #pragma clang loop unroll(full)
+            for (uint b = 0; b < 8; ++b) {
+                W_tile[(k_off + b) * 64 + w_col]     = fma(half((u0 >> (b * 3)) & 7u), sc, bi);
+                W_tile[(k_off + 8 + b) * 64 + w_col] = fma(half((u1 >> (b * 3)) & 7u), sc, bi);
+            }
+        } else {
+            #pragma clang loop unroll(full)
+            for (uint b = 0; b < 16; ++b) W_tile[(k_off + b) * 64 + w_col] = half(0.0h);
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint sg_col = sg_id * 8;
+        #pragma clang loop unroll(full)
+        for (uint kk = 0; kk < 64; kk += 8) {
+            simdgroup_half8x8 mat_b, mat_a0;
+            simdgroup_load(mat_b, W_tile + kk * 64 + sg_col, 64);
+            simdgroup_load(mat_a0, X_tile + kk, 64);
+            simdgroup_multiply_accumulate(acc0, mat_a0, mat_b, acc0);
+            if (two_row_tiles) {
+                simdgroup_half8x8 mat_a1;
+                simdgroup_load(mat_a1, X_tile + 8 * 64 + kk, 64);
+                simdgroup_multiply_accumulate(acc1, mat_a1, mat_b, acc1);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    threadgroup float out_stage[16 * 64];
+    uint sg_col = sg_id * 8;
+    simdgroup_store(acc0, out_stage + sg_col, 64);
+    if (two_row_tiles) simdgroup_store(acc1, out_stage + 8 * 64 + sg_col, 64);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint idx = tid; idx < M * 64; idx += 256) {
+        uint r = idx >> 6, c = idx & 63;
+        if (n_base + c < p.N) y[(size_t)r * p.N + n_base + c] = bfloat(out_stage[r * 64 + c]);
+    }
+}
+
+// Hardware simdgroup_half8x8 MMA for M1/M2/M3/M4: 8-bit (BN=64, BK=64, 256 threads)
+kernel void forkmind_q8_verify_bf16_mma(
+    device const bfloat*   x       [[buffer(0)]],
+    device const uchar4*   w_q     [[buffer(1)]],  // [N, K/4]
+    device const bfloat*   scales  [[buffer(2)]],
+    device const bfloat*   biases  [[buffer(3)]],
+    device bfloat*         y       [[buffer(4)]],
+    constant QmmParams&    p       [[buffer(5)]],
+    uint                   gid_x   [[threadgroup_position_in_grid]],
+    uint                   sg_id   [[simdgroup_index_in_threadgroup]],
+    uint                   tid     [[thread_index_in_threadgroup]]
+) {
+    uint n_base = gid_x * 64;
+    if (n_base >= p.N) return;
+    uint M = min(p.M, 16u);
+    uint K = p.K;
+    uint g_shift = (p.group_size == 128) ? 7u : 6u;
+    uint k_u4 = K >> 2;
+    uint k_groups = K >> g_shift;
+
+    threadgroup half X_tile[16 * 64];
+    threadgroup half W_tile[64 * 64];
+    simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    bool two_row_tiles = (M > 8);
+
+    for (uint kb = 0; kb < K; kb += 64) {
+        uint x_row = tid >> 4;
+        uint x_col4 = (tid & 15) * 4;
+        if (x_row < M && (kb + x_col4 + 3) < K) {
+            device const bfloat4* xp = (device const bfloat4*)(x + (size_t)x_row * K + kb + x_col4);
+            *((threadgroup half4*)(X_tile + x_row * 64 + x_col4)) = half4(clamp(float4(*xp), -65000.0f, 65000.0f));
+        } else {
+            for (uint c = 0; c < 4; ++c) X_tile[x_row * 64 + x_col4 + c] = half(0.0h);
+        }
+
+        uint w_col = tid >> 2;
+        uint w_sub = tid & 3;
+        uint n_idx = n_base + w_col;
+        uint k_off = w_sub * 16;
+        if (n_idx < p.N) {
+            uint g_idx = kb >> g_shift;
+            half sc = half(float(scales[(size_t)n_idx * k_groups + g_idx]));
+            half bi = half(float(biases[(size_t)n_idx * k_groups + g_idx]));
+            device const uchar4* wp = w_q + (size_t)n_idx * k_u4 + (kb >> 2) + w_sub * 4;
+            #pragma clang loop unroll(full)
+            for (uint q = 0; q < 4; ++q) {
+                uchar4 v = wp[q];
+                W_tile[(k_off + q * 4 + 0) * 64 + w_col] = fma(half(v.x), sc, bi);
+                W_tile[(k_off + q * 4 + 1) * 64 + w_col] = fma(half(v.y), sc, bi);
+                W_tile[(k_off + q * 4 + 2) * 64 + w_col] = fma(half(v.z), sc, bi);
+                W_tile[(k_off + q * 4 + 3) * 64 + w_col] = fma(half(v.w), sc, bi);
+            }
+        } else {
+            #pragma clang loop unroll(full)
+            for (uint b = 0; b < 16; ++b) W_tile[(k_off + b) * 64 + w_col] = half(0.0h);
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint sg_col = sg_id * 8;
+        #pragma clang loop unroll(full)
+        for (uint kk = 0; kk < 64; kk += 8) {
+            simdgroup_half8x8 mat_b, mat_a0;
+            simdgroup_load(mat_b, W_tile + kk * 64 + sg_col, 64);
+            simdgroup_load(mat_a0, X_tile + kk, 64);
+            simdgroup_multiply_accumulate(acc0, mat_a0, mat_b, acc0);
+            if (two_row_tiles) {
+                simdgroup_half8x8 mat_a1;
+                simdgroup_load(mat_a1, X_tile + 8 * 64 + kk, 64);
+                simdgroup_multiply_accumulate(acc1, mat_a1, mat_b, acc1);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    threadgroup float out_stage[16 * 64];
+    uint sg_col = sg_id * 8;
+    simdgroup_store(acc0, out_stage + sg_col, 64);
+    if (two_row_tiles) simdgroup_store(acc1, out_stage + 8 * 64 + sg_col, 64);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint idx = tid; idx < M * 64; idx += 256) {
+        uint r = idx >> 6, c = idx & 63;
+        if (n_base + c < p.N) y[(size_t)r * p.N + n_base + c] = bfloat(out_stage[r * 64 + c]);
     }
 }
 
@@ -1411,8 +1666,9 @@ kernel void forkmind_q4_verify_bf16_nax(
 
     uint M = min(p.M, 16u);
     uint K = p.K;
+    uint g_shift = (p.group_size == 128) ? 7u : 6u;
     uint k_u2 = K >> 4;
-    uint k_groups = K >> 6;
+    uint k_groups = K >> g_shift;
 
     threadgroup bfloat A_tg0[16 * 64];
     threadgroup bfloat B_tg0[32 * 64];
@@ -1460,7 +1716,7 @@ kernel void forkmind_q4_verify_bf16_nax(
 
         threadgroup bfloat4* dst4 = (threadgroup bfloat4*)(B_dst + n_off * 64 + k_half);
         if (valid_n) {
-            uint g_idx = kb >> 6;
+            uint g_idx = kb >> g_shift;
             float sc = float(s_row[g_idx]);
             float bi = float(b_row[g_idx]);
             uint4 pk = *(const device uint4*)(w_row + (kb >> 4) + k_half_u2);
@@ -1531,8 +1787,9 @@ kernel void forkmind_q4_verify_bf16_nax_m8(
 
     uint M = min(p.M, 8u);
     uint K = p.K;
+    uint g_shift = (p.group_size == 128) ? 7u : 6u;
     uint k_u2 = K >> 4;
-    uint k_groups = K >> 6;
+    uint k_groups = K >> g_shift;
 
     threadgroup bfloat A_tg0[8 * 64];
     threadgroup bfloat B_tg0[32 * 64];
@@ -1579,7 +1836,7 @@ kernel void forkmind_q4_verify_bf16_nax_m8(
 
         threadgroup bfloat4* dst4 = (threadgroup bfloat4*)(B_dst + n_off * 64 + k_half);
         if (valid_n) {
-            uint g_idx = kb >> 6;
+            uint g_idx = kb >> g_shift;
             float sc = float(s_row[g_idx]);
             float bi = float(b_row[g_idx]);
             uint4 pk = *(const device uint4*)(w_row + (kb >> 4) + k_half_u2);
@@ -1657,8 +1914,9 @@ kernel void forkmind_q6_verify_bf16_nax(
 
     uint M = min(p.M, 16u);
     uint K = p.K;
+    uint g_shift = (p.group_size == 128) ? 7u : 6u;
     uint k_bytes = (K >> 2) * 3; // K * 6 / 8
-    uint k_groups = K >> 6;
+    uint k_groups = K >> g_shift;
 
     threadgroup bfloat A_tg[16 * 64];
     threadgroup bfloat B_tg[64 * 64];
@@ -1698,7 +1956,7 @@ kernel void forkmind_q6_verify_bf16_nax(
 
         threadgroup bfloat4* dst4 = (threadgroup bfloat4*)(B_tg + n_off * 64 + k_half);
         if (valid_n) {
-            uint g_idx = kb >> 6;
+            uint g_idx = kb >> g_shift;
             float sc = float(scales[(size_t)n_idx * k_groups + g_idx]);
             float bi = float(biases[(size_t)n_idx * k_groups + g_idx]);
             // 32 x 6-bit weights = 24 bytes (8 groups of 3 bytes = 4 weights each)
@@ -1747,8 +2005,9 @@ kernel void forkmind_q8_verify_bf16_nax(
 
     uint M = min(p.M, 16u);
     uint K = p.K;
+    uint g_shift = (p.group_size == 128) ? 7u : 6u;
     uint k_u4 = K >> 2;
-    uint k_groups = K >> 6;
+    uint k_groups = K >> g_shift;
 
     threadgroup bfloat A_tg[16 * 64];
     threadgroup bfloat B_tg[64 * 64];
@@ -1788,7 +2047,7 @@ kernel void forkmind_q8_verify_bf16_nax(
 
         threadgroup bfloat4* dst4 = (threadgroup bfloat4*)(B_tg + n_off * 64 + k_half);
         if (valid_n) {
-            uint g_idx = kb >> 6;
+            uint g_idx = kb >> g_shift;
             float sc = float(scales[(size_t)n_idx * k_groups + g_idx]);
             float bi = float(biases[(size_t)n_idx * k_groups + g_idx]);
             device const uchar4* wp = w_q + (size_t)n_idx * k_u4 + (kb >> 2) + (tid & 1) * 8;
@@ -1834,8 +2093,9 @@ kernel void forkmind_q6_gemv_bf16_vec4(
     uint n = gid_x * 4 + sg_id;
     if (n >= p.N) return;
 
+    uint g_shift = (p.group_size == 128) ? 7u : 6u;
     uint k_bytes = (p.K >> 2) * 3;
-    uint k_grp = p.K >> 6;
+    uint k_grp = p.K >> g_shift;
     device const uchar*  w_row = w_q + (size_t)n * k_bytes;
     device const bfloat* s_row = scales + (size_t)n * k_grp;
     device const bfloat* b_row = biases + (size_t)n * k_grp;
@@ -1844,7 +2104,7 @@ kernel void forkmind_q6_gemv_bf16_vec4(
     uint n_chunks = p.K >> 4;
     float acc = 0.0f;
     for (uint ch = lane; ch < n_chunks; ch += 32) {
-        uint g_idx = ch >> 2;
+        uint g_idx = (ch << 4) >> g_shift;
         float sc = float(s_row[g_idx]);
         float bi = float(b_row[g_idx]);
         device const uchar* wp = w_row + (size_t)ch * 12;
@@ -1878,8 +2138,9 @@ kernel void forkmind_q8_gemv_bf16_vec4(
     uint n = gid_x * 4 + sg_id;
     if (n >= p.N) return;
 
+    uint g_shift = (p.group_size == 128) ? 7u : 6u;
     uint k_u4 = p.K >> 2;
-    uint k_grp = p.K >> 6;
+    uint k_grp = p.K >> g_shift;
     device const uchar4* w_row = w_q + (size_t)n * k_u4;
     device const bfloat* s_row = scales + (size_t)n * k_grp;
     device const bfloat* b_row = biases + (size_t)n * k_grp;
@@ -1887,7 +2148,7 @@ kernel void forkmind_q8_gemv_bf16_vec4(
     uint n_chunks = p.K >> 4; // 16 weights = 4 x uchar4 per step
     float acc = 0.0f;
     for (uint ch = lane; ch < n_chunks; ch += 32) {
-        uint g_idx = ch >> 2;
+        uint g_idx = (ch << 4) >> g_shift;
         float sc = float(s_row[g_idx]);
         float bi = float(b_row[g_idx]);
         uint base4 = ch << 2;
@@ -1905,11 +2166,384 @@ kernel void forkmind_q8_gemv_bf16_vec4(
     if (lane == 0) y[n] = bfloat(r);
 }
 
+// Helper: unpack 8 x 3-bit weights from 3 contiguous bytes (24 bits, LSB-first)
+inline void unpack_8x3bit(uchar b0, uchar b1, uchar b2, thread float4 &out0, thread float4 &out1) {
+    uint32_t u = uint32_t(b0) | (uint32_t(b1) << 8) | (uint32_t(b2) << 16);
+    out0 = float4(float(u & 7u), float((u >> 3) & 7u),
+                  float((u >> 6) & 7u), float((u >> 9) & 7u));
+    out1 = float4(float((u >> 12) & 7u), float((u >> 15) & 7u),
+                  float((u >> 18) & 7u), float((u >> 21) & 7u));
+}
+
+// 2-bit Metal 4.0 Verify GEMM (BN=32, BK=64, 2SG = 64 threads, supports group_size 64 & 128!)
+kernel void forkmind_q2_verify_bf16_nax(
+    device const bfloat*  x       [[buffer(0)]],  // [M, K]
+    device const uint2*   w_q     [[buffer(1)]],  // [N, K/32] (32 x 2-bit per uint2 = 8 bytes)
+    device const bfloat*  scales  [[buffer(2)]],  // [N, K/gs]
+    device const bfloat*  biases  [[buffer(3)]],  // [N, K/gs]
+    device bfloat*        y       [[buffer(4)]],  // [M, N]
+    constant QmmParams&   p       [[buffer(5)]],
+    uint                  tile    [[threadgroup_position_in_grid]],
+    uint                  tid     [[thread_index_in_threadgroup]]
+) {
+    uint n_base = tile * 32;
+    if (n_base >= p.N) return;
+
+    uint M = min(p.M, 16u);
+    uint K = p.K;
+    uint g_shift = (p.group_size == 128) ? 7u : 6u;
+    uint k_u2 = K >> 5; // K / 32 uint2s
+    uint k_groups = K >> g_shift;
+
+    threadgroup bfloat A_tg[16 * 64];
+    threadgroup bfloat B_tg[32 * 64];
+
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        16, 32, 64, false, true, true,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroups<2>> gemm_op;
+
+    auto tA = metal::tensor<threadgroup bfloat, metal::extents<int, 64, 16>, metal::tensor_inline>(A_tg, metal::extents<int, 64, 16>());
+    auto tB = metal::tensor<threadgroup bfloat, metal::extents<int, 64, 32>, metal::tensor_inline>(B_tg, metal::extents<int, 64, 32>());
+    auto ct_c = gemm_op.get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>();
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < ct_c.get_capacity(); ++i) {
+        if (ct_c.is_valid_element(i)) ct_c[i] = 0.0f;
+    }
+
+    uint a_row = tid >> 2;
+    uint a_col16 = (tid & 3) * 16;
+    uint n_off = tid >> 1;
+    uint k_half = (tid & 1) * 32;
+    uint n_idx = n_base + n_off;
+    bool valid_n = (n_idx < p.N);
+    bool valid_a = (a_row < M);
+
+    device const uint2*  w_row = w_q + (size_t)n_idx * k_u2;
+    device const bfloat* s_row = scales + (size_t)n_idx * k_groups;
+    device const bfloat* b_row = biases + (size_t)n_idx * k_groups;
+    device const bfloat* x_row = x + (size_t)a_row * K;
+
+    for (uint kb = 0; kb < K; kb += 64) {
+        threadgroup bfloat4* ap = (threadgroup bfloat4*)(A_tg + a_row * 64 + a_col16);
+        if (valid_a) {
+            device const bfloat4* xp = (device const bfloat4*)(x_row + kb + a_col16);
+            ap[0] = xp[0]; ap[1] = xp[1]; ap[2] = xp[2]; ap[3] = xp[3];
+        } else {
+            ap[0] = bfloat4(bfloat(0.0f)); ap[1] = bfloat4(bfloat(0.0f));
+            ap[2] = bfloat4(bfloat(0.0f)); ap[3] = bfloat4(bfloat(0.0f));
+        }
+
+        threadgroup bfloat4* dst4 = (threadgroup bfloat4*)(B_tg + n_off * 64 + k_half);
+        if (valid_n) {
+            uint g_idx = kb >> g_shift;
+            float sc = float(s_row[g_idx]);
+            float bi = float(b_row[g_idx]);
+            uint2 pk = w_row[(kb >> 5) + (tid & 1)];
+            #pragma clang loop unroll(full)
+            for (uint w = 0; w < 2; ++w) {
+                uint32_t v = pk[w];
+                #pragma clang loop unroll(full)
+                for (uint q = 0; q < 4; ++q) {
+                    uint32_t sh = q * 8;
+                    float4 qv = float4(float((v >> (sh + 0)) & 3u), float((v >> (sh + 2)) & 3u),
+                                       float((v >> (sh + 4)) & 3u), float((v >> (sh + 6)) & 3u));
+                    dst4[w * 4 + q] = bfloat4(fma(qv, sc, bi));
+                }
+            }
+        } else {
+            #pragma clang loop unroll(full)
+            for (uint w = 0; w < 8; ++w) dst4[w] = bfloat4(bfloat(0.0f));
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        gemm_op.run(tA, tB, ct_c);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < ct_c.get_capacity(); ++i) {
+        if (ct_c.is_valid_element(i)) {
+            auto idx = ct_c.get_multidimensional_index(i);
+            uint col = n_base + uint(idx[0]);
+            uint row = uint(idx[1]);
+            if (row < M && col < p.N) {
+                y[(size_t)row * p.N + col] = bfloat(ct_c[i]);
+            }
+        }
+    }
+}
+
+// 2-bit M=1 GEMV (4 simdgroups x 2 cols = 8 cols/TG, supports group_size 64 & 128)
+kernel void forkmind_q2_gemv_bf16_vec4(
+    device const bfloat4* x       [[buffer(0)]],  // [K/4]
+    device const uint2*   w_q     [[buffer(1)]],  // [N, K/32]
+    device const bfloat*  scales  [[buffer(2)]],  // [N, K/gs]
+    device const bfloat*  biases  [[buffer(3)]],  // [N, K/gs]
+    device bfloat*        y       [[buffer(4)]],  // [N]
+    constant QmmParams&   p       [[buffer(5)]],
+    uint                  gid_x   [[threadgroup_position_in_grid]],
+    uint                  sg_id   [[simdgroup_index_in_threadgroup]],
+    uint                  lane    [[thread_index_in_simdgroup]]
+) {
+    uint n0 = gid_x * 8 + sg_id * 2;
+    if (n0 >= p.N) return;
+    bool has_n1 = (n0 + 1) < p.N;
+
+    uint g_shift = (p.group_size == 128) ? 7u : 6u;
+    uint k_u2  = p.K >> 5;
+    uint k_grp = p.K >> g_shift;
+
+    device const uint2*  w0_row = w_q + (size_t)n0 * k_u2;
+    device const bfloat* s0_row = scales + (size_t)n0 * k_grp;
+    device const bfloat* b0_row = biases + (size_t)n0 * k_grp;
+    device const uint2*  w1_row = has_n1 ? (w_q + (size_t)(n0 + 1) * k_u2) : w0_row;
+    device const bfloat* s1_row = has_n1 ? (scales + (size_t)(n0 + 1) * k_grp) : s0_row;
+    device const bfloat* b1_row = has_n1 ? (biases + (size_t)(n0 + 1) * k_grp) : b0_row;
+
+    float acc0 = 0.0f, acc1 = 0.0f;
+    for (uint idx = lane; idx < k_u2; idx += 32) {
+        uint g_idx = (idx << 5) >> g_shift;
+        uint2 pk0 = w0_row[idx];
+        float sc0 = float(s0_row[g_idx]), bi0 = float(b0_row[g_idx]);
+        uint2 pk1 = has_n1 ? w1_row[idx] : uint2(0);
+        float sc1 = has_n1 ? float(s1_row[g_idx]) : 0.0f;
+        float bi1 = has_n1 ? float(b1_row[g_idx]) : 0.0f;
+
+        device const bfloat4* xm = x + (idx << 3);
+        float sum0 = 0.0f, sum1 = 0.0f, xsum = 0.0f;
+        #pragma clang loop unroll(full)
+        for (uint w = 0; w < 2; ++w) {
+            uint32_t v0 = pk0[w], v1 = pk1[w];
+            #pragma clang loop unroll(full)
+            for (uint q = 0; q < 4; ++q) {
+                float4 xv = float4(xm[w * 4 + q]);
+                xsum += (xv.x + xv.y) + (xv.z + xv.w);
+                uint32_t sh = q * 8;
+                float4 q0 = float4(float((v0 >> (sh + 0)) & 3u), float((v0 >> (sh + 2)) & 3u),
+                                   float((v0 >> (sh + 4)) & 3u), float((v0 >> (sh + 6)) & 3u));
+                sum0 += dot(xv, q0);
+                if (has_n1) {
+                    float4 q1 = float4(float((v1 >> (sh + 0)) & 3u), float((v1 >> (sh + 2)) & 3u),
+                                       float((v1 >> (sh + 4)) & 3u), float((v1 >> (sh + 6)) & 3u));
+                    sum1 += dot(xv, q1);
+                }
+            }
+        }
+        acc0 += fma(sc0, sum0, bi0 * xsum);
+        if (has_n1) acc1 += fma(sc1, sum1, bi1 * xsum);
+    }
+    float r0 = simd_sum(acc0);
+    float r1 = has_n1 ? simd_sum(acc1) : 0.0f;
+    if (lane == 0) {
+        y[n0] = bfloat(r0);
+        if (has_n1) y[n0 + 1] = bfloat(r1);
+    }
+}
+
+// 3-bit Metal 4.0 Verify GEMM (BN=32, BK=64, 2SG = 64 threads, supports group_size 64 & 128!)
+kernel void forkmind_q3_verify_bf16_nax(
+    device const bfloat*  x       [[buffer(0)]],  // [M, K]
+    device const uchar*   w_q     [[buffer(1)]],  // [N, K * 3 / 8]
+    device const bfloat*  scales  [[buffer(2)]],  // [N, K/gs]
+    device const bfloat*  biases  [[buffer(3)]],  // [N, K/gs]
+    device bfloat*        y       [[buffer(4)]],  // [M, N]
+    constant QmmParams&   p       [[buffer(5)]],
+    uint                  tile    [[threadgroup_position_in_grid]],
+    uint                  tid     [[thread_index_in_threadgroup]]
+) {
+    uint n_base = tile * 32;
+    if (n_base >= p.N) return;
+
+    uint M = min(p.M, 16u);
+    uint K = p.K;
+    uint g_shift = (p.group_size == 128) ? 7u : 6u;
+    uint k_bytes = (K >> 3) * 3; // K * 3 / 8
+    uint k_groups = K >> g_shift;
+
+    threadgroup bfloat A_tg[16 * 64];
+    threadgroup bfloat B_tg[32 * 64];
+
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        16, 32, 64, false, true, true,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroups<2>> gemm_op;
+
+    auto tA = metal::tensor<threadgroup bfloat, metal::extents<int, 64, 16>, metal::tensor_inline>(A_tg, metal::extents<int, 64, 16>());
+    auto tB = metal::tensor<threadgroup bfloat, metal::extents<int, 64, 32>, metal::tensor_inline>(B_tg, metal::extents<int, 64, 32>());
+    auto ct_c = gemm_op.get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>();
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < ct_c.get_capacity(); ++i) {
+        if (ct_c.is_valid_element(i)) ct_c[i] = 0.0f;
+    }
+
+    uint a_row = tid >> 2;
+    uint a_col16 = (tid & 3) * 16;
+    uint n_off = tid >> 1;
+    uint k_half = (tid & 1) * 32;
+    uint n_idx = n_base + n_off;
+    bool valid_n = (n_idx < p.N);
+    bool valid_a = (a_row < M);
+
+    device const uchar*  w_row = w_q + (size_t)n_idx * k_bytes;
+    device const bfloat* s_row = scales + (size_t)n_idx * k_groups;
+    device const bfloat* b_row = biases + (size_t)n_idx * k_groups;
+    device const bfloat* x_row = x + (size_t)a_row * K;
+
+    for (uint kb = 0; kb < K; kb += 64) {
+        threadgroup bfloat4* ap = (threadgroup bfloat4*)(A_tg + a_row * 64 + a_col16);
+        if (valid_a) {
+            device const bfloat4* xp = (device const bfloat4*)(x_row + kb + a_col16);
+            ap[0] = xp[0]; ap[1] = xp[1]; ap[2] = xp[2]; ap[3] = xp[3];
+        } else {
+            ap[0] = bfloat4(bfloat(0.0f)); ap[1] = bfloat4(bfloat(0.0f));
+            ap[2] = bfloat4(bfloat(0.0f)); ap[3] = bfloat4(bfloat(0.0f));
+        }
+
+        threadgroup bfloat4* dst4 = (threadgroup bfloat4*)(B_tg + n_off * 64 + k_half);
+        if (valid_n) {
+            uint g_idx = kb >> g_shift;
+            float sc = float(s_row[g_idx]);
+            float bi = float(b_row[g_idx]);
+            device const uchar* wp = w_row + (kb >> 3) * 3 + (tid & 1) * 12;
+            #pragma clang loop unroll(full)
+            for (uint q = 0; q < 4; ++q) {
+                float4 qa, qb;
+                unpack_8x3bit(wp[q * 3], wp[q * 3 + 1], wp[q * 3 + 2], qa, qb);
+                dst4[q * 2 + 0] = bfloat4(fma(qa, sc, bi));
+                dst4[q * 2 + 1] = bfloat4(fma(qb, sc, bi));
+            }
+        } else {
+            #pragma clang loop unroll(full)
+            for (uint w = 0; w < 8; ++w) dst4[w] = bfloat4(bfloat(0.0f));
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        gemm_op.run(tA, tB, ct_c);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < ct_c.get_capacity(); ++i) {
+        if (ct_c.is_valid_element(i)) {
+            auto idx = ct_c.get_multidimensional_index(i);
+            uint col = n_base + uint(idx[0]);
+            uint row = uint(idx[1]);
+            if (row < M && col < p.N) {
+                y[(size_t)row * p.N + col] = bfloat(ct_c[i]);
+            }
+        }
+    }
+}
+
+// 3-bit M=1 GEMV (4 simdgroups x 1 col = 4 cols/TG, supports group_size 64 & 128)
+kernel void forkmind_q3_gemv_bf16_vec4(
+    device const bfloat4* x       [[buffer(0)]],  // [K/4]
+    device const uchar*   w_q     [[buffer(1)]],  // [N, K * 3 / 8]
+    device const bfloat*  scales  [[buffer(2)]],  // [N, K/gs]
+    device const bfloat*  biases  [[buffer(3)]],  // [N, K/gs]
+    device bfloat*        y       [[buffer(4)]],  // [N]
+    constant QmmParams&   p       [[buffer(5)]],
+    uint                  gid_x   [[threadgroup_position_in_grid]],
+    uint                  sg_id   [[simdgroup_index_in_threadgroup]],
+    uint                  lane    [[thread_index_in_simdgroup]]
+) {
+    uint n = gid_x * 4 + sg_id;
+    if (n >= p.N) return;
+
+    uint g_shift = (p.group_size == 128) ? 7u : 6u;
+    uint k_bytes = (p.K >> 3) * 3;
+    uint k_grp = p.K >> g_shift;
+    device const uchar*  w_row = w_q + (size_t)n * k_bytes;
+    device const bfloat* s_row = scales + (size_t)n * k_grp;
+    device const bfloat* b_row = biases + (size_t)n * k_grp;
+
+    // Each lane processes 32 weights (= 12 bytes = 8 x bfloat4) per step
+    uint n_chunks = p.K >> 5;
+    float acc = 0.0f;
+    for (uint ch = lane; ch < n_chunks; ch += 32) {
+        uint g_idx = (ch << 5) >> g_shift;
+        float sc = float(s_row[g_idx]);
+        float bi = float(b_row[g_idx]);
+        device const uchar* wp = w_row + (size_t)ch * 12;
+        device const bfloat4* xp = x + (ch << 3);
+        float sum = 0.0f;
+        float xsum = 0.0f;
+        #pragma clang loop unroll(full)
+        for (uint q = 0; q < 4; ++q) {
+            float4 xa = float4(xp[q * 2]);
+            float4 xb = float4(xp[q * 2 + 1]);
+            xsum += (xa.x + xa.y + xa.z + xa.w) + (xb.x + xb.y + xb.z + xb.w);
+            float4 qa, qb;
+            unpack_8x3bit(wp[q * 3], wp[q * 3 + 1], wp[q * 3 + 2], qa, qb);
+            sum += dot(xa, qa) + dot(xb, qb);
+        }
+        acc += fma(sc, sum, bi * xsum);
+    }
+    float r = simd_sum(acc);
+    if (lane == 0) y[n] = bfloat(r);
+}
+
 struct BatchEmbedParams {
     uint M;
     uint hidden_size;
     float embed_scale;
+    uint group_size;
 };
+
+// 2-bit Batched Embedding (each thread unpacks 16 x 2-bit weights from 1 uint32)
+kernel void forkmind_embed_q2_bf16_batch(
+    device const uint32_t* w_q       [[buffer(0)]],
+    device const bfloat*   scales    [[buffer(1)]],
+    device const bfloat*   biases    [[buffer(2)]],
+    device const uint32_t* token_ids [[buffer(3)]],
+    device bfloat*         out       [[buffer(4)]],
+    constant BatchEmbedParams& p     [[buffer(5)]],
+    uint2                  gid       [[thread_position_in_grid]] // (word_idx 0..H/16-1, row_idx)
+) {
+    uint h_words = p.hidden_size >> 4;
+    if (gid.x >= h_words || gid.y >= p.M) return;
+    uint tok = token_ids[gid.y];
+    uint g_shift = (p.group_size == 128) ? 7u : 6u;
+    uint h_groups = p.hidden_size >> g_shift;
+    uint g_idx = (gid.x << 4) >> g_shift;
+    uint32_t pk = w_q[(size_t)tok * h_words + gid.x];
+    float sc = float(scales[(size_t)tok * h_groups + g_idx]);
+    float bi = float(biases[(size_t)tok * h_groups + g_idx]);
+    size_t out_base = (size_t)gid.y * p.hidden_size + (gid.x << 4);
+    #pragma clang loop unroll(full)
+    for (uint b = 0; b < 16; ++b) {
+        float q = float((pk >> (b * 2)) & 3u);
+        out[out_base + b] = bfloat(fma(q, sc, bi) * p.embed_scale);
+    }
+}
+
+// 3-bit Batched Embedding (each thread unpacks 8 x 3-bit weights from 3 bytes)
+kernel void forkmind_embed_q3_bf16_batch(
+    device const uchar*    w_q       [[buffer(0)]],
+    device const bfloat*   scales    [[buffer(1)]],
+    device const bfloat*   biases    [[buffer(2)]],
+    device const uint32_t* token_ids [[buffer(3)]],
+    device bfloat*         out       [[buffer(4)]],
+    constant BatchEmbedParams& p     [[buffer(5)]],
+    uint2                  gid       [[thread_position_in_grid]] // (oct_idx 0..H/8-1, row_idx)
+) {
+    uint h_octs = p.hidden_size >> 3;
+    if (gid.x >= h_octs || gid.y >= p.M) return;
+    uint tok = token_ids[gid.y];
+    uint h_bytes = h_octs * 3;
+    uint g_shift = (p.group_size == 128) ? 7u : 6u;
+    uint h_groups = p.hidden_size >> g_shift;
+    uint g_idx = (gid.x << 3) >> g_shift;
+    device const uchar* wp = w_q + (size_t)tok * h_bytes + gid.x * 3;
+    float sc = float(scales[(size_t)tok * h_groups + g_idx]);
+    float bi = float(biases[(size_t)tok * h_groups + g_idx]);
+    float4 qa, qb;
+    unpack_8x3bit(wp[0], wp[1], wp[2], qa, qb);
+    device bfloat4* op = (device bfloat4*)(out + (size_t)gid.y * p.hidden_size + (gid.x << 3));
+    op[0] = bfloat4(fma(qa, sc, bi) * p.embed_scale);
+    op[1] = bfloat4(fma(qb, sc, bi) * p.embed_scale);
+}
 
 // 6-bit Batched Embedding (each thread unpacks 4 x 6-bit weights from 3 bytes)
 kernel void forkmind_embed_q6_bf16_batch(
@@ -1925,8 +2559,9 @@ kernel void forkmind_embed_q6_bf16_batch(
     if (gid.x >= h_quads || gid.y >= p.M) return;
     uint tok = token_ids[gid.y];
     uint h_bytes = h_quads * 3;
-    uint h_groups = p.hidden_size >> 6;
-    uint g_idx = gid.x >> 4; // 16 quads = 64 elements
+    uint g_shift = (p.group_size == 128) ? 7u : 6u;
+    uint h_groups = p.hidden_size >> g_shift;
+    uint g_idx = (gid.x << 2) >> g_shift;
     device const uchar* wp = w_q + (size_t)tok * h_bytes + gid.x * 3;
     float sc = float(scales[(size_t)tok * h_groups + g_idx]);
     float bi = float(biases[(size_t)tok * h_groups + g_idx]);
@@ -1947,8 +2582,9 @@ kernel void forkmind_embed_q8_bf16_batch(
     uint h_quads = p.hidden_size >> 2;
     if (gid.x >= h_quads || gid.y >= p.M) return;
     uint tok = token_ids[gid.y];
-    uint h_groups = p.hidden_size >> 6;
-    uint g_idx = gid.x >> 4;
+    uint g_shift = (p.group_size == 128) ? 7u : 6u;
+    uint h_groups = p.hidden_size >> g_shift;
+    uint g_idx = (gid.x << 2) >> g_shift;
     uchar4 qv = w_q[(size_t)tok * h_quads + gid.x];
     float sc = float(scales[(size_t)tok * h_groups + g_idx]);
     float bi = float(biases[(size_t)tok * h_groups + g_idx]);
@@ -1973,8 +2609,9 @@ kernel void forkmind_embed_q4_bf16_batch(
     uint h_words = p.hidden_size >> 3;
     if (gid.x >= h_words || gid.y >= p.M) return;
     uint tok = token_ids[gid.y];
-    uint h_groups = p.hidden_size >> 6;
-    uint g_idx = gid.x >> 3;
+    uint g_shift = (p.group_size == 128) ? 7u : 6u;
+    uint h_groups = p.hidden_size >> g_shift;
+    uint g_idx = (gid.x << 3) >> g_shift;
     uint32_t pk = w_q[(size_t)tok * h_words + gid.x];
     float sc = float(scales[(size_t)tok * h_groups + g_idx]);
     float bi = float(biases[(size_t)tok * h_groups + g_idx]);

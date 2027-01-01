@@ -960,6 +960,34 @@ struct SplitQkvgParams {
     uint kv_dim;
 };
 
+struct SplitQkvParams {
+    uint M;
+    uint q_dim;
+    uint kv_dim;
+};
+
+kernel void forkmind_split_qkv_bf16(
+    device const bfloat* qkv [[buffer(0)]], // [M, q_dim + 2*kv_dim]
+    device bfloat*       q   [[buffer(1)]], // [M, q_dim]
+    device bfloat*       k   [[buffer(2)]], // [M, kv_dim]
+    device bfloat*       v   [[buffer(3)]], // [M, kv_dim]
+    constant SplitQkvParams& p [[buffer(4)]],
+    uint2                gid [[thread_position_in_grid]]
+) {
+    uint col = gid.x;
+    uint row = gid.y;
+    uint tot = p.q_dim + 2 * p.kv_dim;
+    if (row >= p.M || col >= tot) return;
+    bfloat val = qkv[(size_t)row * tot + col];
+    if (col < p.q_dim) {
+        q[(size_t)row * p.q_dim + col] = val;
+    } else if (col < p.q_dim + p.kv_dim) {
+        k[(size_t)row * p.kv_dim + (col - p.q_dim)] = val;
+    } else {
+        v[(size_t)row * p.kv_dim + (col - p.q_dim - p.kv_dim)] = val;
+    }
+}
+
 kernel void forkmind_split_qkvg_bf16(
     device const bfloat*    qkvg  [[buffer(0)]], // [M, 2*q_dim + 2*kv_dim]
     device bfloat*          q_out [[buffer(1)]], // [M, q_dim]
@@ -2335,9 +2363,10 @@ kernel void forkmind_topk16_pend_bf16(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     // Thread 0 extracts exact top-16 from the 64 warp-level top-2 candidates
-    threadgroup float g_max_logit = 0.0f;
+    // AND computes calibrated PEND (r_t, c_t) directly from Top-16 logits (zero 2nd vocab pass!)
     if (tid == 0) {
         uint n_cand = ((tg_sz + 31) >> 5) * 2;
+        float top_v[16];
         for (uint k = 0; k < 16; ++k) {
             float best_v = -INFINITY;
             int32_t best_j = -1;
@@ -2350,39 +2379,27 @@ kernel void forkmind_topk16_pend_bf16(
             if (best_j >= 0) {
                 topk_ids[row * 16 + k] = s_i[best_j];
                 topk_val[row * 16 + k] = best_v;
+                top_v[k] = best_v;
                 s_v[best_j] = -INFINITY;
             } else {
                 topk_ids[row * 16 + k] = 0;
                 topk_val[row * 16 + k] = -INFINITY;
+                top_v[k] = -INFINITY;
             }
         }
-        g_max_logit = topk_val[row * 16 + 0];
         top1_ids[row] = topk_ids[row * 16 + 0];
-    }
-    if (p.compute_pend == 0) return;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // Compute exact softmax denominator with Muse-Glimmer output_multiplier (0.196116135) + softcap (20.0)
-    // so Blood PEND r_t and c_t reflect the model's TRUE probability distribution!
-    constexpr float kOutMult = 0.19611613513818404f;
-    constexpr float kSoftCap = 20.0f;
-    float max_l = tanh((g_max_logit * kOutMult) / kSoftCap) * kSoftCap;
-    float local_sum = 0.0f;
-    for (uint i = tid; i < p.vocab_size; i += tg_sz) {
-        float sc_l = tanh((float(lr[i]) * kOutMult) / kSoftCap) * kSoftCap;
-        local_sum += exp(sc_l - max_l);
-    }
-    float sg_s = simd_sum(local_sum);
-    if (lane == 0) s_v[sg_id] = sg_s;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    uint n_sg = (tg_sz + 31) >> 5;
-    if (sg_id == 0) {
-        float vv = (lane < n_sg) ? s_v[lane] : 0.0f;
-        float total_exp = simd_sum(vv);
-        if (lane == 0) {
-            float p1 = (total_exp > 0.0f) ? (1.0f / total_exp) : 0.0f;
-            c_vals[row] = p1;
+        if (p.compute_pend != 0) {
+            constexpr float kOutMult = 0.19611613513818404f;
+            constexpr float kSoftCap = 20.0f;
+            float max_l = tanh((top_v[0] * kOutMult) / kSoftCap) * kSoftCap;
+            float sum_exp = 0.0f;
+            #pragma clang loop unroll(full)
+            for (uint k = 0; k < 16; ++k) {
+                float sc_l = tanh((top_v[k] * kOutMult) / kSoftCap) * kSoftCap;
+                sum_exp += exp(sc_l - max_l);
+            }
+            c_vals[row] = (sum_exp > 0.0f) ? (1.0f / sum_exp) : 0.0f;
             // Exact PEND Eq. 2: r_t = 1 - p(draft_t) / p(top1_t) on true scaled+softcapped logits
             uint32_t dtok = verify_ids[row + 1];
             float d_logit = (dtok < p.vocab_size) ? (tanh((float(lr[dtok]) * kOutMult) / kSoftCap) * kSoftCap) : -INFINITY;

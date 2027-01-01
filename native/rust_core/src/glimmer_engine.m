@@ -70,8 +70,10 @@ typedef struct {
     id<MTLBuffer> mlp_conv_base;  // BF16 [2, 2, H]
     id<MTLBuffer> mlp_conv_proj;  // BF16 [1664, H]
     Q4Linear q, k, v, o;
+    Q4Linear qkv;
     Q4Linear mlp_gate, mlp_up, mlp_down;
     Q4Linear mlp_gate_up;
+    bool has_fused_qkv;
     bool has_fused_mlp;
     id<MTLBuffer> k_cache;
     id<MTLBuffer> v_cache;
@@ -109,6 +111,7 @@ static inline float bf16_to_f32(uint16_t b) {
     id<MTLComputePipelineState> p_gqa_batch;
     id<MTLComputePipelineState> p_swi;
     id<MTLComputePipelineState> p_swi_split;
+    id<MTLComputePipelineState> p_split_qkv;
     id<MTLComputePipelineState> p_split_qkvg;
     id<MTLComputePipelineState> p_tap;
     id<MTLComputePipelineState> p_dense;
@@ -277,6 +280,7 @@ void *fm_glimmer_create(
         m->p_gqa_batch  = g_load_pso(dev, lib, @"forkmind_gqa_batch_bf16");
         m->p_swi        = g_load_pso(dev, lib, @"forkmind_swiglu_bf16");
         m->p_swi_split  = g_load_pso(dev, lib, @"forkmind_swiglu_split_bf16");
+        m->p_split_qkv  = g_load_pso(dev, lib, @"forkmind_split_qkv_bf16");
         m->p_split_qkvg = g_load_pso(dev, lib, @"forkmind_split_qkvg_bf16");
         m->p_tap        = g_load_pso(dev, lib, @"forkmind_tap_hidden_bf16");
         m->p_dense      = g_load_pso(dev, lib, @"forkmind_dense_bf16_gemm");
@@ -554,10 +558,22 @@ void fm_glimmer_finalize_fusion(void *handle) {
                 L->mlp_up.w = nil;   L->mlp_up.s = nil;   L->mlp_up.b = nil;
             }
         }
-        // Also fuse DFlash-2 Draft MLP Gate + Up into GPU-Private buffers (saves 5 Q4 dispatches/round!)
+        // Also fuse DFlash-2 Draft Q+K+V and MLP Gate+Up into GPU-Private buffers (saves 15 Q4 dispatches/round!)
         if (m->has_dflash) {
             for (uint32_t l = 0; l < m->df_num_layers; ++l) {
                 DFlashLayer *DL = &m->df_layers[l];
+                if (DL->q.w && DL->k.w && DL->v.w && DL->q.bits == DL->k.bits && DL->q.bits == DL->v.bits) {
+                    id<MTLBuffer> ws[3] = { DL->q.w, DL->k.w, DL->v.w };
+                    id<MTLBuffer> ss[3] = { DL->q.s, DL->k.s, DL->v.s };
+                    id<MTLBuffer> bs[3] = { DL->q.b, DL->k.b, DL->v.b };
+                    DL->qkv.w = concat_priv_bufs(m->dev, m->queue, ws, 3);
+                    DL->qkv.s = concat_priv_bufs(m->dev, m->queue, ss, 3);
+                    DL->qkv.b = concat_priv_bufs(m->dev, m->queue, bs, 3);
+                    DL->qkv.bits = DL->q.bits;
+                    DL->has_fused_qkv = true;
+                    // Keep DL->k and DL->v for enc_dflash_ingest_ctx; release DL->q
+                    DL->q.w = nil; DL->q.s = nil; DL->q.b = nil;
+                }
                 if (DL->mlp_gate.w && DL->mlp_up.w && DL->mlp_gate.bits == DL->mlp_up.bits) {
                     id<MTLBuffer> ws[2] = { DL->mlp_gate.w, DL->mlp_up.w };
                     id<MTLBuffer> ss[2] = { DL->mlp_gate.s, DL->mlp_up.s };
@@ -1060,10 +1076,23 @@ int32_t fm_dflash_propose(
             [enc setBytes:&cp_prep length:sizeof(cp_prep) atIndex:4];
             [enc dispatchThreads:MTLSizeMake(H, L, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
-            // Q, K_prop, V_prop
-            enc_q4_m(enc, m, m->df_b_xconv, 0, &DL->q, m->b_q, 0, L, H, q_dim);
-            enc_q4_m(enc, m, m->df_b_xconv, 0, &DL->k, m->df_b_k, 0, L, H, df_kv_dim);
-            enc_q4_m(enc, m, m->df_b_xconv, 0, &DL->v, m->df_b_v, 0, L, H, df_kv_dim);
+            // Q, K_prop, V_prop (fused single dispatch!)
+            if (DL->has_fused_qkv) {
+                uint32_t qkv_dim = q_dim + 2 * df_kv_dim;
+                enc_q4_m(enc, m, m->df_b_xconv, 0, &DL->qkv, m->b_qkvg, 0, L, H, qkv_dim);
+                SplitQkvgParams sp = { L, q_dim, df_kv_dim };
+                [enc setComputePipelineState:m->p_split_qkv];
+                [enc setBuffer:m->b_qkvg offset:0 atIndex:0];
+                [enc setBuffer:m->b_q offset:0 atIndex:1];
+                [enc setBuffer:m->df_b_k offset:0 atIndex:2];
+                [enc setBuffer:m->df_b_v offset:0 atIndex:3];
+                [enc setBytes:&sp length:sizeof(sp) atIndex:4];
+                [enc dispatchThreads:MTLSizeMake(qkv_dim, L, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            } else {
+                enc_q4_m(enc, m, m->df_b_xconv, 0, &DL->q, m->b_q, 0, L, H, q_dim);
+                enc_q4_m(enc, m, m->df_b_xconv, 0, &DL->k, m->df_b_k, 0, L, H, df_kv_dim);
+                enc_q4_m(enc, m, m->df_b_xconv, 0, &DL->v, m->df_b_v, 0, L, H, df_kv_dim);
+            }
 
             // Weighted per-head q_norm & k_norm
             HeadRmsParams hr = { m->head_dim, 1e-5f };

@@ -488,10 +488,10 @@ impl GlimmerEngine {
 
                 // Blood 0.0.29 FFI PEND verification (~127 ns!)
                 // Note: top1[0..n_draft] predicts positions 1..n_draft; top1[n_draft] is bonus!
-                let (tau_high, tau_mid, conf_low, conf_margin, max_resc) = if use_pend {
-                    // Calibrated PEND (arXiv:2612.46503v1): rescues high-probability particle/synonym ties
-                    // (p(draft) >= 0.35 * p(top1)) when subsequent tokens confirm alignment!
-                    (0.65f32, 0.70f32, 0.50f32, 0.30f32, 3i32)
+                let (tau_r, z0, lambda_z, tau_d, w_max) = if use_pend {
+                    // Calibrated PEND (arXiv:2612.46503v1): rescues near-tie Japanese particles/synonyms
+                    // (p(draft) >= 0.15 * p(top1)) when >=1 confident downstream token aligns with target top1!
+                    (0.85f32, 0.25f32, 0.20f32, 0.30f32, 6i32)
                 } else {
                     // Exact lossless greedy verification
                     (-1.0f32, -1.0f32, -1.0f32, -1.0f32, 0i32)
@@ -501,11 +501,11 @@ impl GlimmerEngine {
                     &top1[..=n_draft_u],
                     &r_vals[..n_draft_u],
                     &c_vals[..n_draft_u],
-                    tau_high,
-                    tau_mid,
-                    conf_low,
-                    conf_margin,
-                    max_resc,
+                    tau_r,
+                    z0,
+                    lambda_z,
+                    tau_d,
+                    w_max,
                 );
 
                 let acc = (pend.accepted as usize).min(n_draft_u);

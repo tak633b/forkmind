@@ -140,9 +140,12 @@ CHAT_HTML = r"""<!doctype html>
 
 <script>
 const STORAGE_KEY = "forkmind_chat_history_v1";
+const ACTIVE_JOB_KEY = "forkmind_active_job_v1";
 let modelId = "local/muse-glimmer-ora-2.5bpw";
 let history = [];
-let aborter = null;
+let activeJobId = null;
+let pollTimer = null;
+let wakeLock = null;
 
 const chatEl = document.getElementById("chat");
 const inputEl = document.getElementById("input");
@@ -152,6 +155,36 @@ const memToggle = document.getElementById("memToggle");
 const modelTag = document.getElementById("modelTag");
 const statusText = document.getElementById("statusText");
 const dotEl = document.getElementById("dot");
+
+async function acquireWakeLock() {
+  try {
+    if ("wakeLock" in navigator && !wakeLock) {
+      wakeLock = await navigator.wakeLock.request("screen");
+      wakeLock.addEventListener("release", () => { wakeLock = null; });
+    }
+  } catch (_) {}
+}
+
+function releaseWakeLock() {
+  try { if (wakeLock) { wakeLock.release(); wakeLock = null; } } catch (_) {}
+}
+
+function setActiveJob(jid) {
+  activeJobId = jid;
+  try {
+    if (jid) localStorage.setItem(ACTIVE_JOB_KEY, jid);
+    else localStorage.removeItem(ACTIVE_JOB_KEY);
+  } catch (_) {}
+}
+
+function renderAssistantHtml(reasoning, full) {
+  let html = "";
+  if (reasoning) {
+    html += `<details class="think"${full ? "" : " open"}><summary>${full ? "思考プロセス" : "思考中..."}</summary><div class="think-body">${escHtml(reasoning)}</div></details>`;
+  }
+  html += full ? renderMd(full) : (reasoning ? "" : "…");
+  return html;
+}
 
 function escHtml(s) {
   return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
@@ -201,14 +234,14 @@ function loadHistory() {
 function renderAll() {
   chatEl.innerHTML = "";
   if (!history.length) {
-    chatEl.innerHTML = `<div class="empty"><h2>Muse-Glimmer 1.5</h2><p>Tailscale 経由でローカル推論に接続しています。<br/>何でも話しかけてください。</p></div>`;
+    chatEl.innerHTML = `<div class="empty"><h2>Muse-Glimmer 1.5</h2><p>Tailscale 経由でローカル推論に接続しています。<br/>生成中に画面ロックしてもバックグラウンドで完了します。</p></div>`;
     return;
   }
-  for (const m of history) appendMsgDom(m.role, m.content, m.meta || "");
+  for (const m of history) appendMsgDom(m.role, m.content, m.meta || "", m.reasoning || "");
   chatEl.scrollTop = chatEl.scrollHeight;
 }
 
-function appendMsgDom(role, content, meta = "") {
+function appendMsgDom(role, content, meta = "", reasoning = "") {
   const empty = chatEl.querySelector(".empty");
   if (empty) empty.remove();
   const wrap = document.createElement("div");
@@ -216,7 +249,7 @@ function appendMsgDom(role, content, meta = "") {
   const bubble = document.createElement("div");
   bubble.className = "bubble";
   if (role === "user") bubble.textContent = content;
-  else bubble.innerHTML = renderMd(content);
+  else bubble.innerHTML = renderAssistantHtml(reasoning, content);
   wrap.appendChild(bubble);
   const metaEl = document.createElement("div");
   metaEl.className = "meta";
@@ -240,8 +273,83 @@ async function fetchHealth() {
   }
 }
 
+let currentDom = null;
+let pollInFlight = false;
+
+function finishUi() {
+  if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+  setActiveJob(null);
+  currentDom = null;
+  releaseWakeLock();
+  sendBtn.textContent = "送信";
+  sendBtn.classList.remove("stop");
+  statusText.textContent = "Ready";
+}
+
+async function pollJobOnce() {
+  if (!activeJobId || pollInFlight) return;
+  pollInFlight = true;
+  const jid = activeJobId;
+  try {
+    const r = await fetch(`/v1/chat/jobs/${jid}`, { cache: "no-store" });
+    if (r.status === 404) {
+      if (currentDom) currentDom.metaEl.textContent = "ジョブ期限切れ";
+      finishUi();
+      return;
+    }
+    const d = await r.json();
+    const sec = Number(d.elapsed_sec || 0);
+    const tps = d.chunks > 0 && sec > 0 ? (d.chunks / sec).toFixed(1) : "-";
+    if (currentDom) {
+      currentDom.bubble.innerHTML = renderAssistantHtml(d.reasoning || "", d.content || "");
+      chatEl.scrollTop = chatEl.scrollHeight;
+    }
+    if (d.status === "running") {
+      if (currentDom) currentDom.metaEl.textContent = `生成中... ${sec.toFixed(1)}s · ~${tps} tok/s`;
+      statusText.textContent = `Generating (${sec.toFixed(1)}s)...`;
+      pollTimer = setTimeout(pollJobOnce, 250);
+    } else if (d.status === "done" || d.status === "cancelled") {
+      const meta = d.status === "cancelled" ? `停止 (${sec.toFixed(1)}s)` : `${sec.toFixed(1)}s · ~${tps} tok/s`;
+      if (currentDom) currentDom.metaEl.textContent = meta;
+      if (d.content || d.reasoning) {
+        history.push({ role: "assistant", content: d.content || "", reasoning: d.reasoning || "", meta });
+        saveHistory();
+      }
+      finishUi();
+    } else {
+      if (currentDom) {
+        currentDom.bubble.textContent = `エラー: ${d.error || "unknown"}`;
+        currentDom.metaEl.textContent = "error";
+      }
+      finishUi();
+    }
+  } catch (_) {
+    // Transient network drop (e.g. phone just locked or waking up) -> NEVER fail, silently retry!
+    if (activeJobId === jid) {
+      statusText.textContent = "再接続中...";
+      pollTimer = setTimeout(pollJobOnce, 800);
+    }
+  } finally {
+    pollInFlight = false;
+  }
+}
+
+function attachAndPoll(jid) {
+  setActiveJob(jid);
+  sendBtn.textContent = "停止";
+  sendBtn.classList.add("stop");
+  statusText.textContent = "Generating...";
+  acquireWakeLock();
+  pollJobOnce();
+}
+
 async function send() {
-  if (aborter) { aborter.abort(); return; }
+  if (activeJobId) {
+    const jid = activeJobId;
+    try { await fetch(`/v1/chat/jobs/${jid}/cancel`, { method: "POST" }); } catch (_) {}
+    pollJobOnce();
+    return;
+  }
   const text = inputEl.value.trim();
   if (!text) return;
   inputEl.value = "";
@@ -251,105 +359,63 @@ async function send() {
   appendMsgDom("user", text);
   saveHistory();
 
-  const { bubble, metaEl } = appendMsgDom("assistant", "…", "生成中...");
-  aborter = new AbortController();
+  currentDom = appendMsgDom("assistant", "", "開始中...");
   sendBtn.textContent = "停止";
   sendBtn.classList.add("stop");
-  statusText.textContent = "Generating...";
-
-  const t0 = performance.now();
-  let full = "";
-  let reasoning = "";
-  let chunks = 0;
-
-  function updateBubble() {
-    let html = "";
-    if (reasoning) {
-      html += `<details class="think"${full ? "" : " open"}><summary>${full ? "思考プロセス" : "思考中..."}</summary><div class="think-body">${escHtml(reasoning)}</div></details>`;
-    }
-    html += full ? renderMd(full) : (reasoning ? "" : "…");
-    bubble.innerHTML = html;
-    chatEl.scrollTop = chatEl.scrollHeight;
-  }
+  statusText.textContent = "Starting...";
 
   try {
     const payload = {
       model: modelId,
       messages: history.map(m => ({ role: m.role, content: m.content })),
-      stream: true,
       max_tokens: 2048,
       temperature: 0.7,
       use_memory: memToggle.checked,
     };
-    const resp = await fetch("/v1/chat/completions", {
+    const resp = await fetch("/v1/chat/jobs", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
-      signal: aborter.signal,
     });
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-
-    const reader = resp.body.getReader();
-    const decoder = new TextDecoder();
-    let buf = "";
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buf += decoder.decode(value, { stream: true });
-      const lines = buf.split("\n");
-      buf = lines.pop() || "";
-      for (const line of lines) {
-        const trimmed = line.trim();
-        if (!trimmed.startsWith("data:")) continue;
-        const dataStr = trimmed.slice(5).trim();
-        if (dataStr === "[DONE]") continue;
-        try {
-          const obj = JSON.parse(dataStr);
-          const d = obj.choices?.[0]?.delta || {};
-          const rDelta = d.reasoning_content || "";
-          const cDelta = d.content || "";
-          if (rDelta) {
-            reasoning += rDelta;
-            chunks++;
-            updateBubble();
-          }
-          if (cDelta) {
-            full += cDelta;
-            chunks++;
-            updateBubble();
-          }
-        } catch (_) {}
-      }
-    }
-    const sec = (performance.now() - t0) / 1000;
-    const tps = chunks > 0 && sec > 0 ? (chunks / sec).toFixed(1) : "-";
-    const meta = `${sec.toFixed(1)}s · ~${tps} tok/s`;
-    metaEl.textContent = meta;
-    history.push({ role: "assistant", content: full, meta });
-    saveHistory();
+    const data = await resp.json();
+    attachAndPoll(data.job_id);
   } catch (e) {
-    if (e.name === "AbortError") {
-      metaEl.textContent = "停止しました";
-      if (full) {
-        history.push({ role: "assistant", content: full, meta: "停止" });
-        saveHistory();
-      }
-    } else {
-      bubble.textContent = `エラー: ${e.message}`;
-      metaEl.textContent = "error";
+    if (currentDom) {
+      currentDom.bubble.textContent = `エラー: ${e.message}`;
+      currentDom.metaEl.textContent = "error";
     }
-  } finally {
-    aborter = null;
-    sendBtn.textContent = "送信";
-    sendBtn.classList.remove("stop");
-    statusText.textContent = "Ready";
-    inputEl.focus();
+    finishUi();
   }
 }
 
+// Instant resume when phone unlocks or returns to foreground!
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible" && activeJobId) {
+    acquireWakeLock();
+    if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+    pollJobOnce();
+  }
+});
+window.addEventListener("focus", () => {
+  if (activeJobId) {
+    if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+    pollJobOnce();
+  }
+});
+window.addEventListener("online", () => {
+  if (activeJobId) {
+    if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+    pollJobOnce();
+  }
+});
+
 sendBtn.addEventListener("click", send);
-newBtn.addEventListener("click", () => {
-  if (aborter) aborter.abort();
+newBtn.addEventListener("click", async () => {
+  if (activeJobId) {
+    try { await fetch(`/v1/chat/jobs/${activeJobId}/cancel`, { method: "POST" }); } catch (_) {}
+    finishUi();
+  }
   history = [];
   saveHistory();
   renderAll();
@@ -368,6 +434,15 @@ inputEl.addEventListener("input", () => {
 loadHistory();
 renderAll();
 fetchHealth();
+
+// Auto-resume if mobile browser reloaded the tab while a job was running!
+try {
+  const savedJob = localStorage.getItem(ACTIVE_JOB_KEY);
+  if (savedJob) {
+    currentDom = appendMsgDom("assistant", "", "復元中...");
+    attachAndPoll(savedJob);
+  }
+} catch (_) {}
 </script>
 </body>
 </html>

@@ -357,6 +357,78 @@ def classify_prompt(prompt: str) -> str:
 
 def make_handler(state: ForkMindState):
     primary_id = state.served_model_name
+    chat_jobs: dict[str, dict] = {}
+    chat_jobs_lock = threading.Lock()
+
+    def _run_external_chat_job(job_id: str, body: dict):
+        try:
+            raw_messages = body.get("messages", [])
+            include_memory = (body.get("forkmind_memory", True) is not False) and (body.get("use_memory", True) is not False)
+            if include_memory:
+                enriched_messages, _ = enrich_messages_with_memory(
+                    raw_messages, state.ontology, state.vault, state.skills, include_memory=True
+                )
+            else:
+                enriched_messages = [dict(m) for m in raw_messages if isinstance(m, dict)]
+
+            req_model = body.get("model")
+            target_model = state.backend.default_model if (not req_model or req_model in ("forkmind", "default")) else str(req_model)
+            forward_payload = dict(body)
+            forward_payload.pop("forkmind_memory", None)
+            forward_payload.pop("use_memory", None)
+            forward_payload["model"] = target_model
+            forward_payload["messages"] = enriched_messages
+            forward_payload["stream"] = True
+
+            buf = ""
+            for raw_chunk in state.backend.chat_completions_stream(forward_payload):
+                with chat_jobs_lock:
+                    job = chat_jobs.get(job_id)
+                    if not job or job["cancel"]:
+                        if job:
+                            job["status"] = "cancelled"
+                            job["elapsed_sec"] = round(time.perf_counter() - job["t0"], 2)
+                        return
+                buf += raw_chunk.decode("utf-8", errors="replace")
+                lines = buf.split("\n")
+                buf = lines.pop()
+                for line in lines:
+                    s = line.strip()
+                    if not s.startswith("data:"):
+                        continue
+                    data_str = s[5:].strip()
+                    if data_str == "[DONE]":
+                        continue
+                    try:
+                        obj = json.loads(data_str)
+                        delta = (obj.get("choices") or [{}])[0].get("delta") or {}
+                        r_delta = delta.get("reasoning_content") or ""
+                        c_delta = delta.get("content") or ""
+                        if r_delta or c_delta:
+                            with chat_jobs_lock:
+                                job = chat_jobs.get(job_id)
+                                if job:
+                                    if r_delta:
+                                        job["reasoning"] += r_delta
+                                        job["chunks"] += 1
+                                    if c_delta:
+                                        job["content"] += c_delta
+                                        job["chunks"] += 1
+                                    job["elapsed_sec"] = round(time.perf_counter() - job["t0"], 2)
+                    except Exception:
+                        pass
+            with chat_jobs_lock:
+                job = chat_jobs.get(job_id)
+                if job and job["status"] == "running":
+                    job["status"] = "cancelled" if job["cancel"] else "done"
+                    job["elapsed_sec"] = round(time.perf_counter() - job["t0"], 2)
+        except Exception as e:
+            with chat_jobs_lock:
+                job = chat_jobs.get(job_id)
+                if job:
+                    job["status"] = "error"
+                    job["error"] = str(e)
+                    job["elapsed_sec"] = round(time.perf_counter() - job["t0"], 2)
     model_ids = [primary_id]
     for alias in ("forkmind", "forkmind-fast", "forkmind-engram", "forkmind-udr", "forkmind-deep", "forkmind-council"):
         if alias not in model_ids:
@@ -395,6 +467,24 @@ def make_handler(state: ForkMindState):
             qs = parse_qs(parsed.query)
             if path in ("/", "/chat"):
                 self._send_html(CHAT_HTML)
+                return
+            if path.startswith("/v1/chat/jobs/"):
+                job_id = path[len("/v1/chat/jobs/"):].strip("/")
+                with chat_jobs_lock:
+                    job = chat_jobs.get(job_id)
+                    snap = {
+                        "id": job["id"],
+                        "status": job["status"],
+                        "content": job["content"],
+                        "reasoning": job["reasoning"],
+                        "chunks": job["chunks"],
+                        "elapsed_sec": round(time.perf_counter() - job["t0"], 2) if job["status"] == "running" else job["elapsed_sec"],
+                        "error": job["error"],
+                    } if job else None
+                if snap is None:
+                    self._send_json(404, {"error": "job not found"})
+                else:
+                    self._send_json(200, snap)
                 return
             if path in ("/ui", "/dashboard"):
                 self._send_html(DASHBOARD_HTML)
@@ -811,6 +901,39 @@ def make_handler(state: ForkMindState):
                 self._send_json(200, openai_to_responses_response(
                     model_id, text, parsed_tcs, prompt_tokens, comp_tokens, cached_toks, fm_meta
                 ))
+                return
+
+            if self.path == "/v1/chat/jobs":
+                if state.backend is None:
+                    self._send_json(400, {"error": "background jobs require external backend mode"})
+                    return
+                job_id = uuid.uuid4().hex[:12]
+                with chat_jobs_lock:
+                    if len(chat_jobs) >= 50:
+                        oldest_key = next(iter(chat_jobs))
+                        chat_jobs.pop(oldest_key, None)
+                    chat_jobs[job_id] = {
+                        "id": job_id,
+                        "status": "running",
+                        "content": "",
+                        "reasoning": "",
+                        "chunks": 0,
+                        "error": None,
+                        "cancel": False,
+                        "t0": time.perf_counter(),
+                        "elapsed_sec": 0.0,
+                    }
+                threading.Thread(target=_run_external_chat_job, args=(job_id, body), daemon=True).start()
+                self._send_json(200, {"job_id": job_id})
+                return
+
+            if self.path.startswith("/v1/chat/jobs/") and self.path.endswith("/cancel"):
+                job_id = self.path[len("/v1/chat/jobs/"):-len("/cancel")].strip("/")
+                with chat_jobs_lock:
+                    job = chat_jobs.get(job_id)
+                    if job:
+                        job["cancel"] = True
+                self._send_json(200, {"ok": True, "job_id": job_id})
                 return
 
             if self.path != "/v1/chat/completions":

@@ -22,7 +22,7 @@ from huggingface_hub import snapshot_download
 from peft import LoraConfig, get_peft_model
 from safetensors.torch import load_file, save_file
 from tqdm import tqdm
-from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
+from transformers import AutoModelForImageTextToText, AutoTokenizer, BitsAndBytesConfig
 
 TARGET_MODEL_ID = os.environ.get("TARGET_MODEL_ID", "meta-models/Muse-Glimmer-1.5-30B")
 BASE_DRAFT_ID = os.environ.get("BASE_DRAFT_ID", "meta-models/Muse-Glimmer-1.5-30B-assistant")
@@ -249,7 +249,7 @@ def main() -> None:
 
         print(f"[TARGET] Loading {TARGET_MODEL_ID} (4-bit BnB for fast extraction)...", flush=True)
         q_cfg = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_compute_dtype=torch.bfloat16)
-        target = AutoModelForCausalLM.from_pretrained(
+        target = AutoModelForImageTextToText.from_pretrained(
             TARGET_MODEL_ID,
             torch_dtype=torch.bfloat16,
             device_map="auto",
@@ -262,7 +262,12 @@ def main() -> None:
         torch.save({"embed_w": embed_w, "lm_head_w": lm_head_w}, CACHE_DIR / "shared_heads.pt")
 
         captured = {}
-        layers_mod = target.model.layers if hasattr(target, "model") else target.language_model.model.layers
+        if hasattr(target, "language_model") and hasattr(target.language_model, "model"):
+            layers_mod = target.language_model.model.layers
+        elif hasattr(target, "model") and hasattr(target.model, "language_model"):
+            layers_mod = target.model.language_model.layers
+        else:
+            layers_mod = target.model.layers
         hooks = []
         for lid in TARGET_LAYER_IDS:
             def _mk(i):

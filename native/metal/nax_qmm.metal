@@ -932,6 +932,57 @@ kernel void forkmind_swiglu_bf16(
     out[gid] = bfloat(silu * float(up[gid]));
 }
 
+// Fused SwiGLU reading concatenated [M, 2*FFN] -> [M, FFN] (zero extra pass!)
+struct SwigluSplitParams {
+    uint M;
+    uint FFN;
+};
+
+kernel void forkmind_swiglu_split_bf16(
+    device const bfloat*      gate_up [[buffer(0)]], // [M, 2 * FFN]
+    device bfloat*            out     [[buffer(1)]], // [M, FFN]
+    constant SwigluSplitParams& p     [[buffer(2)]],
+    uint2                     gid     [[thread_position_in_grid]] // (ffn_idx, row_idx)
+) {
+    if (gid.x >= p.FFN || gid.y >= p.M) return;
+    size_t row_in = (size_t)gid.y * (2 * p.FFN);
+    float g = float(gate_up[row_in + gid.x]);
+    float u = float(gate_up[row_in + p.FFN + gid.x]);
+    float silu = g / (1.0f + exp(-g));
+    out[(size_t)gid.y * p.FFN + gid.x] = bfloat(silu * u);
+}
+
+// Split fused [M, q_dim + kv_dim + kv_dim + q_dim] -> separate b_q, b_k, b_v, b_agate
+struct SplitQkvgParams {
+    uint M;
+    uint q_dim;
+    uint kv_dim;
+};
+
+kernel void forkmind_split_qkvg_bf16(
+    device const bfloat*    qkvg  [[buffer(0)]], // [M, 2*q_dim + 2*kv_dim]
+    device bfloat*          q_out [[buffer(1)]], // [M, q_dim]
+    device bfloat*          k_out [[buffer(2)]], // [M, kv_dim]
+    device bfloat*          v_out [[buffer(3)]], // [M, kv_dim]
+    device bfloat*          g_out [[buffer(4)]], // [M, q_dim]
+    constant SplitQkvgParams& p   [[buffer(5)]],
+    uint2                   gid   [[thread_position_in_grid]] // (col_idx, row_idx)
+) {
+    uint total = 2 * p.q_dim + 2 * p.kv_dim;
+    if (gid.x >= total || gid.y >= p.M) return;
+    bfloat val = qkvg[(size_t)gid.y * total + gid.x];
+    uint c = gid.x;
+    if (c < p.q_dim) {
+        q_out[(size_t)gid.y * p.q_dim + c] = val;
+    } else if (c < p.q_dim + p.kv_dim) {
+        k_out[(size_t)gid.y * p.kv_dim + (c - p.q_dim)] = val;
+    } else if (c < p.q_dim + 2 * p.kv_dim) {
+        v_out[(size_t)gid.y * p.kv_dim + (c - p.q_dim - p.kv_dim)] = val;
+    } else {
+        g_out[(size_t)gid.y * p.q_dim + (c - p.q_dim - 2 * p.kv_dim)] = val;
+    }
+}
+
 kernel void forkmind_argmax_bf16(
     device const bfloat*   logits  [[buffer(0)]],
     device int32_t*        out_ids [[buffer(1)]],

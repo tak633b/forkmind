@@ -85,6 +85,7 @@ unsafe extern "C" {
         w: *const c_void, wl: usize,
     );
 
+    fn fm_glimmer_finalize_fusion(handle: *mut c_void);
     fn fm_glimmer_reset_kv(handle: *mut c_void);
 
     fn fm_glimmer_forward_batch(
@@ -234,6 +235,7 @@ impl GlimmerEngine {
             }
         }
         drop(shards);
+        unsafe { fm_glimmer_finalize_fusion(handle) };
 
         let mut has_dflash = false;
         if let Some(ddir) = draft_dir {

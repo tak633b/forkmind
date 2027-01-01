@@ -147,8 +147,17 @@ pub fn run_server(
     println!("[ForkMind v4 Server] Loading Rust BPE tokenizer from {:?}...", tok_path);
     let tokenizer = BpeTokenizer::load(&tok_path).expect("load tokenizer.json");
     let mut engine = GlimmerEngine::load(metallib_path, model_dir, draft_dir);
-    let mem_path = Path::new("/tmp/forkmind_v4_ontology.db");
-    let memory = OntologyMemory::open(mem_path).expect("open ontology sqlite memory");
+    let mem_path = if let Ok(p) = std::env::var("FORKMIND_MEMORY_DB") {
+        std::path::PathBuf::from(p)
+    } else if let Ok(home) = std::env::var("HOME") {
+        let dir = std::path::PathBuf::from(home).join(".forkmind");
+        let _ = std::fs::create_dir_all(&dir);
+        dir.join("ontology_v4.db")
+    } else {
+        std::path::PathBuf::from("/tmp/forkmind_v4_ontology.db")
+    };
+    println!("[ForkMind v4 Server] Opening Ontology SQLite memory at {:?}", mem_path);
+    let memory = OntologyMemory::open(&mem_path).expect("open ontology sqlite memory");
     let mut photon = PhotonScheduler::new(65_536, 4096, 512);
     let mut req_counter: u32 = 0;
 

@@ -59,6 +59,29 @@ unsafe extern "C" {
     ) -> f64;
 }
 
+fn resolve_metallib() -> std::path::PathBuf {
+    if let Ok(p) = std::env::var("FORKMIND_METALLIB") {
+        let pb = std::path::PathBuf::from(p);
+        if pb.is_file() {
+            return pb;
+        }
+    }
+    let rel = std::path::PathBuf::from("../metal/forkmind.metallib");
+    if rel.is_file() {
+        return rel;
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        // target/release/forkmind-native -> ../../metal/forkmind.metallib or ../../../metal/forkmind.metallib
+        for anc in exe.ancestors().take(5) {
+            let cand = anc.join("metal/forkmind.metallib");
+            if cand.is_file() {
+                return cand;
+            }
+        }
+    }
+    rel
+}
+
 fn main() {
     unsafe {
         blood_ffi::blood_thread_enter();
@@ -71,8 +94,8 @@ fn main() {
         let draft_dir = args.get(4).filter(|s| !s.is_empty() && *s != "-").map(Path::new);
         let block_size: u32 = args.get(5).and_then(|s| s.parse().ok()).unwrap_or(8);
         let use_pend: bool = args.get(6).map(|s| s == "pend" || s == "1").unwrap_or(false);
-        let metallib = Path::new("../metal/forkmind.metallib");
-        server::run_server("127.0.0.1", port, metallib, model_dir, draft_dir, block_size, use_pend);
+        let metallib = resolve_metallib();
+        server::run_server("127.0.0.1", port, &metallib, model_dir, draft_dir, block_size, use_pend);
         unsafe { blood_ffi::blood_thread_leave() };
         return;
     }
@@ -86,8 +109,8 @@ fn main() {
         let draft_dir = args.get(5).filter(|s| !s.is_empty() && *s != "-").map(Path::new);
         let block_size: u32 = args.get(6).and_then(|s| s.parse().ok()).unwrap_or(8);
         let use_pend: bool = args.get(7).map(|s| s == "pend" || s == "1").unwrap_or(false);
-        let metallib = Path::new("../metal/forkmind.metallib");
-        glimmer::run_native_generate(metallib, model_dir, draft_dir, &prompt_ids, max_new, block_size, use_pend);
+        let metallib = resolve_metallib();
+        glimmer::run_native_generate(&metallib, model_dir, draft_dir, &prompt_ids, max_new, block_size, use_pend);
         unsafe { blood_ffi::blood_thread_leave() };
         return;
     }

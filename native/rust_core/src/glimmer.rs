@@ -127,14 +127,20 @@ fn open_shards(dir: &Path) -> Vec<MmapSafeTensors> {
         .collect()
 }
 
-fn find_tensor(shards: &[MmapSafeTensors], key: &str) -> (*const c_void, usize) {
-    for sh in shards {
-        if let Some(sp) = sh.get(key) {
-            let ptr = unsafe { sh.base_ptr().add(sp.data_start) as *const c_void };
-            return (ptr, sp.byte_len);
+fn find_tensor_any(shards: &[MmapSafeTensors], keys: &[&str]) -> (*const c_void, usize) {
+    for &key in keys {
+        for sh in shards {
+            if let Some(sp) = sh.get(key) {
+                let ptr = unsafe { sh.base_ptr().add(sp.data_start) as *const c_void };
+                return (ptr, sp.byte_len);
+            }
         }
     }
-    panic!("Missing required tensor in SafeTensors shards: {}", key);
+    panic!("Missing required tensor in SafeTensors shards: {:?}", keys);
+}
+
+fn find_tensor(shards: &[MmapSafeTensors], key: &str) -> (*const c_void, usize) {
+    find_tensor_any(shards, &[key])
 }
 
 pub struct GenerateStats {
@@ -191,9 +197,9 @@ impl GlimmerEngine {
         let (es, esl) = find_tensor(&shards, "language_model.model.embed_tokens.scales");
         let (eb, ebl) = find_tensor(&shards, "language_model.model.embed_tokens.biases");
         let (fnw, fnl) = find_tensor(&shards, "language_model.model.norm.weight");
-        let (lw, lwl) = find_tensor(&shards, "lm_head.weight");
-        let (ls, lsl) = find_tensor(&shards, "lm_head.scales");
-        let (lb, lbl) = find_tensor(&shards, "lm_head.biases");
+        let (lw, lwl) = find_tensor_any(&shards, &["lm_head.weight", "language_model.lm_head.weight"]);
+        let (ls, lsl) = find_tensor_any(&shards, &["lm_head.scales", "language_model.lm_head.scales"]);
+        let (lb, lbl) = find_tensor_any(&shards, &["lm_head.biases", "language_model.lm_head.biases"]);
         unsafe {
             fm_glimmer_set_global(handle, ew, ewl, es, esl, eb, ebl, fnw, fnl, lw, lwl, ls, lsl, lb, lbl);
         }

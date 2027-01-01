@@ -6,7 +6,7 @@
 // Every connection gets its own thread for parsing, tokenizing, decoding and socket I/O, so
 // /health and /v1/models answer during a generation and a slow client never stalls the GPU.
 use crate::blood_ffi;
-use crate::glimmer::{GenerateStats, GlimmerEngine, EOS_IDS, MAX_SEQ};
+use crate::glimmer::{context_from_env, GenerateStats, GlimmerEngine, EOS_IDS};
 use crate::memory::OntologyMemory;
 use crate::photon::PhotonScheduler;
 use crate::tokenizer::{parse_json_string, BpeTokenizer};
@@ -212,7 +212,7 @@ impl Engine for GlimmerEngine {
         self.has_dflash
     }
     fn context_limit(&self) -> usize {
-        MAX_SEQ as usize
+        self.context as usize
     }
     fn generate<F: FnMut(&[i32])>(
         &mut self,
@@ -297,10 +297,11 @@ pub fn run_server(
     block_size: u32,
     default_pend: bool,
 ) {
+    let context = context_from_env();
     let tok_path = model_dir.join("tokenizer.json");
     println!("[ForkMind v4 Server] Loading Rust BPE tokenizer from {:?}...", tok_path);
     let tokenizer = BpeTokenizer::load(&tok_path).expect("load tokenizer.json");
-    let engine = GlimmerEngine::load(metallib_path, model_dir, draft_dir);
+    let engine = GlimmerEngine::load(metallib_path, model_dir, draft_dir, context);
     let mem_path = if let Ok(p) = std::env::var("FORKMIND_MEMORY_DB") {
         std::path::PathBuf::from(p)
     } else if let Ok(home) = std::env::var("HOME") {
@@ -315,8 +316,8 @@ pub fn run_server(
     let addr = format!("{}:{}", host, port);
     let listener = TcpListener::bind(&addr).expect("bind TCP listener");
     println!(
-        "[ForkMind v4 Native Server] Listening on http://{} (DFlash-2={}, block_size={}, PEND={})",
-        addr, engine.has_dflash, block_size, default_pend
+        "[ForkMind v4 Native Server] Listening on http://{} (DFlash-2={}, block_size={}, PEND={}, context={})",
+        addr, engine.has_dflash, block_size, default_pend, context
     );
 
     serve(listener, engine, tokenizer, memory, block_size, default_pend);

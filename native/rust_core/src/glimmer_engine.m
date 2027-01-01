@@ -344,6 +344,7 @@ void *fm_glimmer_create(
             m->layers[l].is_sliding = ((l % 4) != 3);
             m->layers[l].k_cache = [dev newBufferWithLength:kv_bytes options:MTLResourceStorageModePrivate];
             m->layers[l].v_cache = [dev newBufferWithLength:kv_bytes options:MTLResourceStorageModePrivate];
+            if (!m->layers[l].k_cache || !m->layers[l].v_cache) return NULL;
         }
 
         uint32_t q_dim = num_q_heads * head_dim;
@@ -465,7 +466,8 @@ void fm_glimmer_set_layer_norm(
 // ---------------------------------------------------------------------------
 // DFlash-2 Draft Model Setup (shares embed_tokens, lm_head, and GPU device!)
 // ---------------------------------------------------------------------------
-void fm_dflash_init(void *handle, uint32_t num_layers, uint32_t num_kv_heads, const uint32_t *target_layer_ids) {
+// Returns 0 when the draft KV cache could not be allocated.
+int32_t fm_dflash_init(void *handle, uint32_t num_layers, uint32_t num_kv_heads, const uint32_t *target_layer_ids) {
     @autoreleasepool {
         FmGlimmerObj *m = (__bridge FmGlimmerObj *)handle;
         m->has_dflash = true;
@@ -480,6 +482,7 @@ void fm_dflash_init(void *handle, uint32_t num_layers, uint32_t num_kv_heads, co
         for (uint32_t l = 0; l < num_layers; ++l) {
             m->df_layers[l].k_cache = [m->dev newBufferWithLength:kv_bytes options:MTLResourceStorageModePrivate];
             m->df_layers[l].v_cache = [m->dev newBufferWithLength:kv_bytes options:MTLResourceStorageModePrivate];
+            if (!m->df_layers[l].k_cache || !m->df_layers[l].v_cache) return 0;
         }
         uint32_t H = m->hidden_size;
         uint32_t df_kv_dim = num_kv_heads * m->head_dim;
@@ -492,6 +495,7 @@ void fm_dflash_init(void *handle, uint32_t num_layers, uint32_t num_kv_heads, co
         m->df_b_k     = [m->dev newBufferWithLength:(size_t)FM_MAX_BATCH * df_kv_dim * 2 options:MTLResourceStorageModePrivate];
         m->df_b_v     = [m->dev newBufferWithLength:(size_t)FM_MAX_BATCH * df_kv_dim * 2 options:MTLResourceStorageModePrivate];
         m->df_b_hproj = [m->dev newBufferWithLength:(size_t)FM_MAX_BATCH * FM_SELECTOR_RANK * 2 options:MTLResourceStorageModeShared];
+        return 1;
     }
 }
 
@@ -846,7 +850,7 @@ static inline void enc_dflash_ingest_ctx(
         [enc dispatchThreads:MTLSizeMake(m->head_dim / 2, m->df_num_kv_heads, S) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
 
         BatchKvAttnParams kvp = {
-            m->num_q_heads, m->df_num_kv_heads, m->head_dim, m->df_ctx_len, S, 2048, 0, 0, 0.0f
+            m->num_q_heads, m->df_num_kv_heads, m->head_dim, m->df_ctx_len, S, m->sliding_window, 0, 0, 0.0f
         };
         [enc setComputePipelineState:m->p_kvw_batch];
         [enc setBuffer:m->df_b_k offset:0 atIndex:0];
@@ -1225,7 +1229,7 @@ int32_t fm_dflash_propose(
             // Temporarily write K_prop, V_prop at [ctx_len .. ctx_len + L - 1] (zero concat copy!)
             BatchKvAttnParams kvp = {
                 m->num_q_heads, m->df_num_kv_heads, m->head_dim, ctx_len, L,
-                2048, 0 /* non-causal */, 0 /* no gate */, attn_scale
+                m->sliding_window, 0 /* non-causal */, 0 /* no gate */, attn_scale
             };
             [enc setComputePipelineState:m->p_kvw_batch];
             [enc setBuffer:m->df_b_k offset:0 atIndex:0];

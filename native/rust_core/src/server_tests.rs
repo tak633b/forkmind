@@ -301,6 +301,30 @@ fn large_budgets_pass_through_and_impossible_ones_get_a_400() {
 }
 
 #[test]
+fn the_default_frame_holds_24576_tokens() {
+    let (port, log) = start_with(answer("ok"), crate::glimmer::DEFAULT_CONTEXT as usize, &[]);
+    let long = |chars: usize, extra: &str| {
+        format!("{{{}\"messages\":[{{\"role\":\"user\",\"content\":\"{}\"}}]}}", extra, "x".repeat(chars))
+    };
+    // The chat template adds 10 tokens and every byte is one token here.
+    assert!(chat(port, &long(20_000, "\"max_tokens\":4566,")).contains("\"content\":\"ok\""));
+    let refused = chat(port, &long(20_000, "\"max_tokens\":4567,"));
+    assert!(refused.starts_with("HTTP/1.1 400 Bad Request\r\n"), "{}", refused);
+    assert!(refused.contains("holds 24576 tokens in total and the prompt is 20010, so max_tokens can be at most 4566"), "{}", refused);
+
+    chat(port, &long(6_000, "")); // plenty of room: the usual default
+    chat(port, &long(24_565, "")); // one token left
+    let full = chat(port, &long(24_566, ""));
+    assert!(full.starts_with("HTTP/1.1 400 ") && full.contains("the prompt is 24576 tokens"), "{}", full);
+
+    let calls = log.calls();
+    assert_eq!(
+        calls.iter().map(|c| (c.prompt_tokens, c.max_new)).collect::<Vec<_>>(),
+        [(20_010, 4566), (6_010, 256), (24_575, 1)]
+    );
+}
+
+#[test]
 fn an_engine_that_gives_up_is_reported_as_an_error() {
     let (port, _) = start(vec![vec![b'a' as i32]]); // no end token, budget not reached
     assert!(chat(port, &ask("")).starts_with("HTTP/1.1 500 "));

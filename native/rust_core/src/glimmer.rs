@@ -9,9 +9,29 @@ use std::time::Instant;
 
 pub const EOS_IDS: [i32; 3] = [200001, 200002, 200008];
 const DFLASH_MASK_ID: u32 = 201818;
-/// Rows in the KV cache. Nothing wraps or checks writes past it, so callers must keep
-/// `prompt + max_new_tokens <= MAX_SEQ` (the last verify block ends exactly there).
-pub const MAX_SEQ: u32 = 2048;
+/// Attention span of the sliding layers and of the draft. A trained property of both models
+/// (`sliding_window` in their config.json), unrelated to how long a request may be.
+const SLIDING_WINDOW: u32 = 2048;
+pub const DEFAULT_CONTEXT: u32 = 24_576;
+/// `max_position_embeddings` of both models.
+const MAX_CONTEXT: u32 = 1_048_576;
+
+/// Tokens one request may occupy (prompt + output), from `FORKMIND_CONTEXT` or the default.
+/// Each token costs 73,728 bytes of BF16 KV cache, allocated in full at load.
+pub fn context_from_env() -> u32 {
+    let value = std::env::var("FORKMIND_CONTEXT").ok();
+    parse_context(value.as_deref()).unwrap_or_else(|e| panic!("{}", e))
+}
+
+fn parse_context(value: Option<&str>) -> Result<u32, String> {
+    let Some(text) = value.map(str::trim).filter(|t| !t.is_empty()) else {
+        return Ok(DEFAULT_CONTEXT);
+    };
+    match text.parse::<u32>() {
+        Ok(n) if (256..=MAX_CONTEXT).contains(&n) => Ok(n),
+        _ => Err(format!("FORKMIND_CONTEXT must be a whole number from 256 to {}, got {:?}", MAX_CONTEXT, text)),
+    }
+}
 
 unsafe extern "C" {
     fn fm_glimmer_create(
@@ -59,7 +79,7 @@ unsafe extern "C" {
         num_layers: u32,
         num_kv_heads: u32,
         target_layer_ids: *const u32,
-    );
+    ) -> i32;
 
     fn fm_dflash_set_global(
         handle: *mut c_void,
@@ -231,6 +251,9 @@ pub struct GenerateStats {
 pub struct GlimmerEngine {
     handle: *mut c_void,
     pub has_dflash: bool,
+    /// Rows in the KV cache. Nothing wraps or checks writes past it, so callers must keep
+    /// `prompt + max_new_tokens <= context` (the last verify block ends exactly there).
+    pub context: u32,
 }
 
 unsafe impl Send for GlimmerEngine {}
@@ -245,7 +268,7 @@ impl Drop for GlimmerEngine {
 }
 
 impl GlimmerEngine {
-    pub fn load(metallib_path: &Path, model_dir: &Path, draft_dir: Option<&Path>) -> Self {
+    pub fn load(metallib_path: &Path, model_dir: &Path, draft_dir: Option<&Path>, context: u32) -> Self {
         let t_load = Instant::now();
         let shards = open_shards(model_dir);
 
@@ -260,8 +283,8 @@ impl GlimmerEngine {
                 2,      // num_kv_heads
                 128,    // head_dim
                 202048, // vocab_size
-                MAX_SEQ, // max_seq
-                2048,   // sliding_window
+                context, // max_seq
+                SLIDING_WINDOW,
             )
         };
         assert!(!handle.is_null(), "fm_glimmer_create failed");
@@ -320,7 +343,8 @@ impl GlimmerEngine {
         if let Some(ddir) = draft_dir {
             let dshards = open_shards(ddir);
             let target_ids: [u32; 5] = [1, 13, 25, 37, 49];
-            unsafe { fm_dflash_init(handle, 5, 8, target_ids.as_ptr()) };
+            let ready = unsafe { fm_dflash_init(handle, 5, 8, target_ids.as_ptr()) };
+            assert!(ready != 0, "fm_dflash_init failed: no memory for a {}-token draft KV cache", context);
 
             let (fc_w, fc_wl) = find_tensor(&dshards, "fc.weight");
             let (fc_s, fc_sl) = find_tensor(&dshards, "fc.scales");
@@ -380,7 +404,7 @@ impl GlimmerEngine {
             t_load.elapsed().as_secs_f64()
         );
 
-        Self { handle, has_dflash }
+        Self { handle, has_dflash, context }
     }
 
     /// Setting `stop` ends generation before the next GPU pass (prefill chunk or decode round).
@@ -666,7 +690,7 @@ pub fn run_native_generate(
     block_size: u32,
     use_pend: bool,
 ) -> Vec<i32> {
-    let mut engine = GlimmerEngine::load(metallib_path, model_dir, draft_dir);
+    let mut engine = GlimmerEngine::load(metallib_path, model_dir, draft_dir, context_from_env());
     let stats = engine.generate(prompt_ids, max_new_tokens, block_size, use_pend, &AtomicBool::new(false), |_| {});
     let gen_n = stats.tokens.len().saturating_sub(1);
     println!(
@@ -700,4 +724,20 @@ pub fn run_native_generate(
     }
     println!("GENERATED_IDS={:?}", stats.tokens);
     stats.tokens
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn context_defaults_and_can_be_set_from_outside() {
+        assert_eq!(parse_context(None), Ok(24_576));
+        assert_eq!(parse_context(Some("")), Ok(24_576));
+        assert_eq!(parse_context(Some(" 8192 ")), Ok(8192));
+        assert_eq!(parse_context(Some("1048576")), Ok(1_048_576));
+        for bad in ["0", "255", "1048577", "-1", "24k", "99999999999"] {
+            assert!(parse_context(Some(bad)).unwrap_err().contains("FORKMIND_CONTEXT"), "{}", bad);
+        }
+    }
 }

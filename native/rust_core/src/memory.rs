@@ -188,7 +188,10 @@ impl OntologyMemory {
 
     pub fn query_active_facts(&self, keyword: &str, limit: usize) -> Vec<String> {
         let mut out = Vec::new();
-        let pat = format!("%{}%", keyword);
+        // SQLite text stops at NUL, so a keyword holding one cannot match anything.
+        let Ok(c_pat) = CString::new(format!("%{}%", keyword)) else {
+            return out;
+        };
         let sql = CString::new(
             "SELECT subject, predicate, object FROM relations WHERE valid_to IS NULL AND (subject LIKE ?1 OR predicate LIKE ?1 OR object LIKE ?1) ORDER BY recorded_at DESC LIMIT ?2;",
         )
@@ -197,7 +200,6 @@ impl OntologyMemory {
         if unsafe { sqlite3_prepare_v2(self.db, sql.as_ptr(), -1, &mut stmt, ptr::null_mut()) } != SQLITE_OK {
             return out;
         }
-        let c_pat = CString::new(pat).unwrap();
         unsafe {
             sqlite3_bind_text(stmt, 1, c_pat.as_ptr(), -1, SQLITE_TRANSIENT);
             sqlite3_bind_int64(stmt, 2, limit as i64);

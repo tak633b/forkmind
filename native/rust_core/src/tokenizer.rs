@@ -41,7 +41,17 @@ fn build_gpt2_byte_maps() -> ([char; 256], HashMap<char, u8>) {
     (b2c, c2b)
 }
 
-fn parse_json_string(bytes: &[u8], pos: &mut usize) -> Option<String> {
+fn parse_hex4(bytes: &[u8], pos: usize) -> Option<u32> {
+    let hex = bytes.get(pos..pos + 4)?;
+    if !hex.iter().all(u8::is_ascii_hexdigit) {
+        return None;
+    }
+    u32::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()
+}
+
+/// Reads the JSON string whose opening quote is at `*pos`, leaving `*pos` after the closing quote.
+/// Half of a surrogate pair on its own becomes U+FFFD.
+pub(crate) fn parse_json_string(bytes: &[u8], pos: &mut usize) -> Option<String> {
     if *pos >= bytes.len() || bytes[*pos] != b'"' {
         return None;
     }
@@ -65,25 +75,20 @@ fn parse_json_string(bytes: &[u8], pos: &mut usize) -> Option<String> {
                 b't' => out.push('\t'),
                 b'b' => out.push('\u{0008}'),
                 b'f' => out.push('\u{000C}'),
-                b'u' if *pos + 4 <= bytes.len() => {
-                    let hex = std::str::from_utf8(&bytes[*pos..*pos + 4]).ok()?;
-                    let code = u32::from_str_radix(hex, 16).ok()?;
-                    *pos += 4;
-                    if (0xD800..=0xDBFF).contains(&code)
-                        && *pos + 6 <= bytes.len()
-                        && &bytes[*pos..*pos + 2] == b"\\u"
-                    {
-                        let hex2 = std::str::from_utf8(&bytes[*pos + 2..*pos + 6]).ok()?;
-                        let low = u32::from_str_radix(hex2, 16).ok()?;
-                        *pos += 6;
-                        let cp = 0x10000 + (((code - 0xD800) << 10) | (low - 0xDC00));
-                        if let Some(ch) = char::from_u32(cp) {
-                            out.push(ch);
+                b'u' => match parse_hex4(bytes, *pos) {
+                    Some(code) => {
+                        *pos += 4;
+                        let mut cp = code;
+                        if (0xD800..=0xDBFF).contains(&code) && bytes[*pos..].starts_with(b"\\u") {
+                            if let Some(low @ 0xDC00..=0xDFFF) = parse_hex4(bytes, *pos + 2) {
+                                *pos += 6;
+                                cp = 0x10000 + (((code - 0xD800) << 10) | (low - 0xDC00));
+                            }
                         }
-                    } else if let Some(ch) = char::from_u32(code) {
-                        out.push(ch);
+                        out.push(char::from_u32(cp).unwrap_or(char::REPLACEMENT_CHARACTER));
                     }
-                }
+                    None => out.push('u'),
+                },
                 other => out.push(other as char),
             }
         } else if b < 0x80 {
@@ -285,14 +290,28 @@ impl BpeTokenizer {
         })
     }
 
-    pub fn decode_ids(&self, ids: &[i32]) -> String {
+    /// Raw bytes of `ids`. One character may be split across tokens, so a partial list of ids
+    /// does not have to be valid UTF-8.
+    pub fn decode_bytes(&self, ids: &[i32]) -> Vec<u8> {
         let mut raw = Vec::new();
         for &id in ids {
             if id >= 0 && (id as usize) < self.id_to_bytes.len() {
                 raw.extend_from_slice(&self.id_to_bytes[id as usize]);
             }
         }
-        String::from_utf8_lossy(&raw).into_owned()
+        raw
+    }
+
+    /// One token per byte (id == byte value), so tests can cut a character anywhere.
+    #[cfg(test)]
+    pub fn byte_level_for_tests() -> Self {
+        let (byte_to_char, _) = build_gpt2_byte_maps();
+        Self {
+            id_to_bytes: (0..=255u8).map(|b| vec![b]).collect(),
+            token_to_id: (0..256).map(|b| (byte_to_char[b].to_string(), b as u32)).collect(),
+            merge_ranks: HashMap::new(),
+            byte_to_char,
+        }
     }
 
     pub fn encode_text(&self, text: &str) -> Vec<u32> {

@@ -4,10 +4,14 @@ use crate::blood_ffi;
 use crate::loader::MmapSafeTensors;
 use std::ffi::{c_void, CString};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-const EOS_IDS: [i32; 3] = [200001, 200002, 200008];
+pub const EOS_IDS: [i32; 3] = [200001, 200002, 200008];
 const DFLASH_MASK_ID: u32 = 201818;
+/// Rows in the KV cache. Nothing wraps or checks writes past it, so callers must keep
+/// `prompt + max_new_tokens <= MAX_SEQ` (the last verify block ends exactly there).
+pub const MAX_SEQ: u32 = 2048;
 
 unsafe extern "C" {
     fn fm_glimmer_create(
@@ -256,7 +260,7 @@ impl GlimmerEngine {
                 2,      // num_kv_heads
                 128,    // head_dim
                 202048, // vocab_size
-                2048,   // max_seq
+                MAX_SEQ, // max_seq
                 2048,   // sliding_window
             )
         };
@@ -379,12 +383,14 @@ impl GlimmerEngine {
         Self { handle, has_dflash }
     }
 
+    /// Setting `stop` ends generation before the next GPU pass (prefill chunk or decode round).
     pub fn generate<F>(
         &mut self,
         prompt_ids: &[u32],
         max_new_tokens: usize,
         block_size: u32,
         use_pend: bool,
+        stop: &AtomicBool,
         mut on_tokens: F,
     ) -> GenerateStats
     where
@@ -399,7 +405,7 @@ impl GlimmerEngine {
 
         // Batched prefill in chunks of 16!
         let mut idx = 0usize;
-        while idx < prompt_ids.len() {
+        while idx < prompt_ids.len() && !stop.load(Ordering::Relaxed) {
             let chunk_end = (idx + 16).min(prompt_ids.len());
             let chunk = &prompt_ids[idx..chunk_end];
             let is_last = chunk_end == prompt_ids.len();
@@ -470,7 +476,7 @@ impl GlimmerEngine {
         if !self.has_dflash || block_size <= 1 {
             // Pure AR decode
             let mut cur_tok = first_tok;
-            while out_ids.len() < max_new_tokens {
+            while out_ids.len() < max_new_tokens && !stop.load(Ordering::Relaxed) {
                 let tid = cur_tok as u32;
                 let mut top1 = [0i32; 1];
                 let mut gms = 0.0f64;
@@ -508,7 +514,7 @@ impl GlimmerEngine {
             let mut pending_ctx_rows: u32 = 0; // Prompt ctx already ingested during prefill
             let mut cur_bs: u32 = if block_size >= 16 { 8 } else { block_size };
             let mut ema_acc: f32 = 2.5;
-            while out_ids.len() < max_new_tokens {
+            while out_ids.len() < max_new_tokens && !stop.load(Ordering::Relaxed) {
                 let remain = max_new_tokens - out_ids.len();
                 let bs = (cur_bs as usize).min(remain + 1).min(16) as u32;
                 if bs <= 1 {
@@ -661,7 +667,7 @@ pub fn run_native_generate(
     use_pend: bool,
 ) -> Vec<i32> {
     let mut engine = GlimmerEngine::load(metallib_path, model_dir, draft_dir);
-    let stats = engine.generate(prompt_ids, max_new_tokens, block_size, use_pend, |_| {});
+    let stats = engine.generate(prompt_ids, max_new_tokens, block_size, use_pend, &AtomicBool::new(false), |_| {});
     let gen_n = stats.tokens.len().saturating_sub(1);
     println!(
         "[ForkMind v4 Native] Prefilled {} tok in {:.2}s ({:.1} tok/s)",

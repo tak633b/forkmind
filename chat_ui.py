@@ -57,10 +57,19 @@ CHAT_HTML = r"""<!doctype html>
   .msg.assistant { align-self: flex-start; max-width: 96%; }
   .bubble {
     padding: 12px 15px; border-radius: var(--radius); line-height: 1.65; font-size: 14.5px;
-    border: 1px solid var(--border); word-break: break-word;
+    border: 1px solid var(--border); word-break: break-word; overflow-wrap: anywhere;
   }
+  .bubble a { color: var(--accent); text-decoration: underline; word-break: break-all; }
   .msg.user .bubble { background: var(--user-bg); border-color: rgba(88, 166, 255, 0.28); white-space: pre-wrap; }
   .msg.assistant .bubble { background: var(--panel); }
+  .tool-bar { display: flex; flex-direction: column; gap: 5px; margin: 0 0 10px; }
+  .tool-pill {
+    display: flex; align-items: center; gap: 6px; font-size: 12px; font-family: var(--mono);
+    padding: 5px 10px; border-radius: 8px; background: rgba(88, 166, 255, 0.08);
+    border: 1px solid rgba(88, 166, 255, 0.22); color: #c9d1d9; overflow-wrap: anywhere;
+  }
+  .tool-pill.done { background: rgba(63, 185, 80, 0.08); border-color: rgba(63, 185, 80, 0.25); }
+  .tool-pill.error { background: rgba(248, 81, 73, 0.08); border-color: rgba(248, 81, 73, 0.28); color: #ffa198; }
   .meta { font-size: 11px; font-family: var(--mono); color: var(--muted); padding: 0 4px; }
   .bubble p { margin: 0 0 0.7em; }
   .bubble p:last-child { margin-bottom: 0; }
@@ -118,6 +127,7 @@ CHAT_HTML = r"""<!doctype html>
       </div>
     </div>
     <div class="actions">
+      <label class="chip" title="URL自動読込とWeb検索ツールを有効化"><input type="checkbox" id="webToggle" checked />Web検索</label>
       <label class="chip" title="ForkMind 記憶（Memory）を自動で参照"><input type="checkbox" id="memToggle" checked />Memory</label>
       <button class="chip" id="newBtn" type="button">新規チャット</button>
       <a class="chip" href="/dashboard">Dashboard</a>
@@ -128,7 +138,7 @@ CHAT_HTML = r"""<!doctype html>
 
   <footer>
     <div class="composer">
-      <textarea id="input" rows="1" placeholder="メッセージを入力…（Enterで送信 / Shift+Enterで改行）"></textarea>
+      <textarea id="input" rows="1" placeholder="メッセージやURLを入力…（Web検索・リンク読込対応）"></textarea>
       <button class="send-btn" id="sendBtn" type="button">送信</button>
     </div>
     <div class="hint">
@@ -151,6 +161,7 @@ const chatEl = document.getElementById("chat");
 const inputEl = document.getElementById("input");
 const sendBtn = document.getElementById("sendBtn");
 const newBtn = document.getElementById("newBtn");
+const webToggle = document.getElementById("webToggle");
 const memToggle = document.getElementById("memToggle");
 const modelTag = document.getElementById("modelTag");
 const statusText = document.getElementById("statusText");
@@ -177,17 +188,34 @@ function setActiveJob(jid) {
   } catch (_) {}
 }
 
-function renderAssistantHtml(reasoning, full) {
-  let html = "";
+function renderToolsHtml(toolEvents) {
+  if (!Array.isArray(toolEvents) || !toolEvents.length) return "";
+  const items = toolEvents.map(ev => {
+    const icon = ev.tool === "web_search" ? "🔍" : "🌐";
+    const cls = ev.status === "done" ? "done" : (ev.status === "error" ? "error" : "running");
+    return `<div class="tool-pill ${cls}"><span>${icon}</span><span>${escHtml(ev.summary || ev.input || ev.tool)}</span></div>`;
+  }).join("");
+  return `<div class="tool-bar">${items}</div>`;
+}
+
+function renderAssistantHtml(reasoning, full, toolEvents = []) {
+  let html = renderToolsHtml(toolEvents);
   if (reasoning) {
     html += `<details class="think"${full ? "" : " open"}><summary>${full ? "思考プロセス" : "思考中..."}</summary><div class="think-body">${escHtml(reasoning)}</div></details>`;
   }
-  html += full ? renderMd(full) : (reasoning ? "" : "…");
+  html += full ? renderMd(full) : ((reasoning || (toolEvents && toolEvents.length)) ? "" : "…");
   return html;
 }
 
 function escHtml(s) {
-  return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+}
+
+function renderUserHtml(raw) {
+  const escaped = escHtml(raw);
+  return escaped.replace(/(https?:\/\/[^\s<>"'「」『』【】（）()\[\]{}、。，．！？]+)/g, (u) => {
+    return `<a href="${u}" target="_blank" rel="noopener noreferrer">${u}</a>`;
+  });
 }
 
 function renderMd(raw) {
@@ -198,6 +226,17 @@ function renderMd(raw) {
     return `\u0000CODE${idx}\u0000`;
   });
   text = escHtml(text);
+  const inlineLinks = [];
+  text = text.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, label, url) => {
+    const idx = inlineLinks.length;
+    inlineLinks.push(`<a href="${url}" target="_blank" rel="noopener noreferrer">${label}</a>`);
+    return `\u0000LINK${idx}\u0000`;
+  });
+  text = text.replace(/(https?:\/\/[^\s<>"'「」『』【】（）()\[\]{}、。，．！？]+)/g, (u) => {
+    const idx = inlineLinks.length;
+    inlineLinks.push(`<a href="${u}" target="_blank" rel="noopener noreferrer">${u}</a>`);
+    return `\u0000LINK${idx}\u0000`;
+  });
   text = text.replace(/`([^`\n]+)`/g, "<code>$1</code>");
   text = text.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
   text = text.replace(/^### (.+)$/gm, "<h3>$1</h3>");
@@ -209,6 +248,7 @@ function renderMd(raw) {
     if (/^<(h[1-3]|ul|div)/.test(p) || /^\u0000CODE\d+\u0000$/.test(p)) return p;
     return `<p>${p.replace(/\n/g, "<br/>")}</p>`;
   }).join("");
+  text = text.replace(/\u0000LINK(\d+)\u0000/g, (_, i) => inlineLinks[Number(i)]);
   return text.replace(/\u0000CODE(\d+)\u0000/g, (_, i) => blocks[Number(i)]);
 }
 
@@ -237,19 +277,19 @@ function renderAll() {
     chatEl.innerHTML = `<div class="empty"><h2>Muse-Glimmer 1.5</h2><p>Tailscale 経由でローカル推論に接続しています。<br/>生成中に画面ロックしてもバックグラウンドで完了します。</p></div>`;
     return;
   }
-  for (const m of history) appendMsgDom(m.role, m.content, m.meta || "", m.reasoning || "");
+  for (const m of history) appendMsgDom(m.role, m.content, m.meta || "", m.reasoning || "", m.tool_events || []);
   chatEl.scrollTop = chatEl.scrollHeight;
 }
 
-function appendMsgDom(role, content, meta = "", reasoning = "") {
+function appendMsgDom(role, content, meta = "", reasoning = "", toolEvents = []) {
   const empty = chatEl.querySelector(".empty");
   if (empty) empty.remove();
   const wrap = document.createElement("div");
   wrap.className = `msg ${role}`;
   const bubble = document.createElement("div");
   bubble.className = "bubble";
-  if (role === "user") bubble.textContent = content;
-  else bubble.innerHTML = renderAssistantHtml(reasoning, content);
+  if (role === "user") bubble.innerHTML = renderUserHtml(content);
+  else bubble.innerHTML = renderAssistantHtml(reasoning, content, toolEvents);
   wrap.appendChild(bubble);
   const metaEl = document.createElement("div");
   metaEl.className = "meta";
@@ -300,19 +340,21 @@ async function pollJobOnce() {
     const d = await r.json();
     const sec = Number(d.elapsed_sec || 0);
     const tps = d.chunks > 0 && sec > 0 ? (d.chunks / sec).toFixed(1) : "-";
+    const tools = Array.isArray(d.tool_events) ? d.tool_events : [];
     if (currentDom) {
-      currentDom.bubble.innerHTML = renderAssistantHtml(d.reasoning || "", d.content || "");
+      currentDom.bubble.innerHTML = renderAssistantHtml(d.reasoning || "", d.content || "", tools);
       chatEl.scrollTop = chatEl.scrollHeight;
     }
     if (d.status === "running") {
-      if (currentDom) currentDom.metaEl.textContent = `生成中... ${sec.toFixed(1)}s · ~${tps} tok/s`;
-      statusText.textContent = `Generating (${sec.toFixed(1)}s)...`;
+      const lbl = d.status_label || "生成中...";
+      if (currentDom) currentDom.metaEl.textContent = `${lbl} ${sec.toFixed(1)}s · ~${tps} tok/s`;
+      statusText.textContent = `${lbl} (${sec.toFixed(1)}s)`;
       pollTimer = setTimeout(pollJobOnce, 250);
     } else if (d.status === "done" || d.status === "cancelled") {
       const meta = d.status === "cancelled" ? `停止 (${sec.toFixed(1)}s)` : `${sec.toFixed(1)}s · ~${tps} tok/s`;
       if (currentDom) currentDom.metaEl.textContent = meta;
-      if (d.content || d.reasoning) {
-        history.push({ role: "assistant", content: d.content || "", reasoning: d.reasoning || "", meta });
+      if (d.content || d.reasoning || tools.length) {
+        history.push({ role: "assistant", content: d.content || "", reasoning: d.reasoning || "", tool_events: tools, meta });
         saveHistory();
       }
       finishUi();
@@ -371,6 +413,7 @@ async function send() {
       max_tokens: 2048,
       temperature: 0.7,
       use_memory: memToggle.checked,
+      use_web: webToggle.checked,
     };
     const resp = await fetch("/v1/chat/jobs", {
       method: "POST",

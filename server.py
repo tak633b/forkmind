@@ -36,6 +36,16 @@ from compat_api import (
 )
 from dashboard import DASHBOARD_HTML
 from chat_ui import CHAT_HTML
+from web_tools import (
+    WEB_TOOL_SYSTEM_PROMPT,
+    extract_urls,
+    fetch_url,
+    format_fetched_page,
+    format_search_results,
+    parse_web_tool_calls,
+    strip_tool_calls,
+    web_search,
+)
 from embeddings import ForkMindEmbedder
 from memory_sleep import MemTSleepManager
 from ontology_sqlite import OntologySQLiteStore
@@ -362,9 +372,41 @@ def make_handler(state: ForkMindState):
     chat_jobs_lock = threading.Lock()
 
     def _run_external_chat_job(job_id: str, body: dict):
+        def _is_cancelled() -> bool:
+            with chat_jobs_lock:
+                job = chat_jobs.get(job_id)
+                if not job or job["cancel"]:
+                    if job:
+                        job["status"] = "cancelled"
+                        job["elapsed_sec"] = round(time.perf_counter() - job["t0"], 2)
+                    return True
+            return False
+
+        def _add_tool_event(tool_name: str, tool_input: str, summary: str) -> int:
+            with chat_jobs_lock:
+                job = chat_jobs.get(job_id)
+                if not job:
+                    return -1
+                ev = {"tool": tool_name, "input": tool_input, "status": "running", "summary": summary}
+                job["tool_events"].append(ev)
+                job["status_label"] = summary
+                job["elapsed_sec"] = round(time.perf_counter() - job["t0"], 2)
+                return len(job["tool_events"]) - 1
+
+        def _update_tool_event(idx: int, status: str, summary: str) -> None:
+            if idx < 0:
+                return
+            with chat_jobs_lock:
+                job = chat_jobs.get(job_id)
+                if job and idx < len(job["tool_events"]):
+                    job["tool_events"][idx]["status"] = status
+                    job["tool_events"][idx]["summary"] = summary
+                    job["elapsed_sec"] = round(time.perf_counter() - job["t0"], 2)
+
         try:
             raw_messages = body.get("messages", [])
             include_memory = (body.get("forkmind_memory", True) is not False) and (body.get("use_memory", True) is not False)
+            use_web = body.get("use_web", True) is not False
             if include_memory:
                 enriched_messages, _ = enrich_messages_with_memory(
                     raw_messages, state.ontology, state.vault, state.skills, include_memory=True
@@ -372,56 +414,170 @@ def make_handler(state: ForkMindState):
             else:
                 enriched_messages = [dict(m) for m in raw_messages if isinstance(m, dict)]
 
+            # Step 1: Auto-fetch any URLs directly pasted in the latest user message
+            if use_web:
+                last_user_idx = None
+                for i in range(len(enriched_messages) - 1, -1, -1):
+                    if enriched_messages[i].get("role") == "user":
+                        last_user_idx = i
+                        break
+                if last_user_idx is not None:
+                    last_text = str(enriched_messages[last_user_idx].get("content") or "")
+                    pasted_urls = extract_urls(last_text, max_urls=3)
+                    if pasted_urls:
+                        fetched_blocks: list[str] = []
+                        for u in pasted_urls:
+                            if _is_cancelled():
+                                return
+                            ev_idx = _add_tool_event("fetch_url", u, f"ページ取得中: {u}")
+                            res = fetch_url(u, max_chars=6000, timeout=10.0)
+                            if res.get("ok"):
+                                _update_tool_event(ev_idx, "done", f"取得完了: {res.get('title') or u} ({res.get('chars', 0)}文字)")
+                            else:
+                                _update_tool_event(ev_idx, "error", f"取得失敗: {res.get('error', 'error')}")
+                            fetched_blocks.append(format_fetched_page(res))
+                        enriched_messages[last_user_idx] = dict(enriched_messages[last_user_idx])
+                        enriched_messages[last_user_idx]["content"] = (
+                            last_text + "\n\n[添付URLの自動取得結果]\n" + "\n\n".join(fetched_blocks)
+                        )
+
+                # Inject tool-use instructions into system prompt
+                if enriched_messages and enriched_messages[0].get("role") == "system":
+                    enriched_messages[0] = dict(enriched_messages[0])
+                    enriched_messages[0]["content"] = str(enriched_messages[0].get("content") or "") + "\n\n" + WEB_TOOL_SYSTEM_PROMPT
+                else:
+                    enriched_messages.insert(0, {"role": "system", "content": WEB_TOOL_SYSTEM_PROMPT})
+
             req_model = body.get("model")
             target_model = state.backend.default_model if (not req_model or req_model in ("forkmind", "default")) else str(req_model)
-            forward_payload = dict(body)
-            forward_payload.pop("forkmind_memory", None)
-            forward_payload.pop("use_memory", None)
-            forward_payload["model"] = target_model
-            forward_payload["messages"] = enriched_messages
-            forward_payload["stream"] = True
+            max_rounds = 3 if use_web else 1
 
-            buf = ""
-            for raw_chunk in state.backend.chat_completions_stream(forward_payload):
+            for round_idx in range(max_rounds):
+                if _is_cancelled():
+                    return
                 with chat_jobs_lock:
                     job = chat_jobs.get(job_id)
-                    if not job or job["cancel"]:
-                        if job:
-                            job["status"] = "cancelled"
-                            job["elapsed_sec"] = round(time.perf_counter() - job["t0"], 2)
+                    if job:
+                        job["status_label"] = "回答生成中..." if round_idx > 0 else "生成中..."
+
+                forward_payload = dict(body)
+                forward_payload.pop("forkmind_memory", None)
+                forward_payload.pop("use_memory", None)
+                forward_payload.pop("use_web", None)
+                forward_payload["model"] = target_model
+                forward_payload["messages"] = enriched_messages
+                forward_payload["stream"] = True
+
+                buf = ""
+                round_content = ""
+                saw_tool_tag = False
+                if round_idx > 0:
+                    with chat_jobs_lock:
+                        job = chat_jobs.get(job_id)
+                        if job and job["reasoning"]:
+                            job["reasoning"] += "\n---\n"
+
+                for raw_chunk in state.backend.chat_completions_stream(forward_payload):
+                    if _is_cancelled():
                         return
-                buf += raw_chunk.decode("utf-8", errors="replace")
-                lines = buf.split("\n")
-                buf = lines.pop()
-                for line in lines:
-                    s = line.strip()
-                    if not s.startswith("data:"):
-                        continue
-                    data_str = s[5:].strip()
-                    if data_str == "[DONE]":
-                        continue
-                    try:
-                        obj = json.loads(data_str)
-                        delta = (obj.get("choices") or [{}])[0].get("delta") or {}
-                        r_delta = delta.get("reasoning_content") or ""
-                        c_delta = delta.get("content") or ""
-                        if r_delta or c_delta:
-                            with chat_jobs_lock:
-                                job = chat_jobs.get(job_id)
-                                if job:
-                                    if r_delta:
-                                        job["reasoning"] += r_delta
-                                        job["chunks"] += 1
-                                    if c_delta:
-                                        job["content"] += c_delta
-                                        job["chunks"] += 1
-                                    job["elapsed_sec"] = round(time.perf_counter() - job["t0"], 2)
-                    except Exception:
-                        pass
+                    buf += raw_chunk.decode("utf-8", errors="replace")
+                    lines = buf.split("\n")
+                    buf = lines.pop()
+                    for line in lines:
+                        s = line.strip()
+                        if not s.startswith("data:"):
+                            continue
+                        data_str = s[5:].strip()
+                        if data_str == "[DONE]":
+                            continue
+                        try:
+                            obj = json.loads(data_str)
+                            delta = (obj.get("choices") or [{}])[0].get("delta") or {}
+                            r_delta = delta.get("reasoning_content") or ""
+                            c_delta = delta.get("content") or ""
+                            if r_delta or c_delta:
+                                if c_delta:
+                                    round_content += c_delta
+                                    if use_web and ("<tool_call" in round_content):
+                                        saw_tool_tag = True
+                                with chat_jobs_lock:
+                                    job = chat_jobs.get(job_id)
+                                    if job:
+                                        if r_delta:
+                                            job["reasoning"] += r_delta
+                                            job["chunks"] += 1
+                                        if c_delta:
+                                            job["chunks"] += 1
+                                            if saw_tool_tag:
+                                                # Hide raw <tool_call> tags while streaming
+                                                prefix = round_content.split("<tool_call", 1)[0].strip()
+                                                job["content"] = prefix
+                                                job["status_label"] = "ツール呼び出し中..."
+                                            else:
+                                                job["content"] = round_content
+                                        job["elapsed_sec"] = round(time.perf_counter() - job["t0"], 2)
+                        except Exception:
+                            pass
+
+                # Check if model requested tool execution
+                calls = parse_web_tool_calls(round_content) if (use_web and round_idx + 1 < max_rounds) else []
+                if calls:
+                    with chat_jobs_lock:
+                        job = chat_jobs.get(job_id)
+                        if job:
+                            job["content"] = ""
+                    tool_outputs: list[str] = []
+                    for tc in calls[:3]:
+                        if _is_cancelled():
+                            return
+                        t_name = tc["name"]
+                        t_args = tc.get("arguments") or {}
+                        if t_name == "web_search":
+                            q = str(t_args.get("query") or "").strip()
+                            ev_idx = _add_tool_event("web_search", q, f"Web検索中: {q}")
+                            s_res = web_search(q, max_results=5, timeout=10.0)
+                            if s_res.get("ok"):
+                                _update_tool_event(ev_idx, "done", f"Web検索: {q} ({len(s_res.get('results', []))}件)")
+                            else:
+                                _update_tool_event(ev_idx, "error", f"Web検索失敗: {q}")
+                            tool_outputs.append(format_search_results(s_res))
+                        elif t_name == "fetch_url":
+                            u = str(t_args.get("url") or "").strip()
+                            ev_idx = _add_tool_event("fetch_url", u, f"ページ取得中: {u}")
+                            f_res = fetch_url(u, max_chars=6000, timeout=10.0)
+                            if f_res.get("ok"):
+                                _update_tool_event(ev_idx, "done", f"取得完了: {f_res.get('title') or u}")
+                            else:
+                                _update_tool_event(ev_idx, "error", f"取得失敗: {f_res.get('error', 'error')}")
+                            tool_outputs.append(format_fetched_page(f_res))
+
+                    enriched_messages.append({"role": "assistant", "content": round_content})
+                    enriched_messages.append({
+                        "role": "user",
+                        "content": (
+                            "以下はツール実行結果です。これらを根拠としてユーザーに日本語で分かりやすく回答してください。"
+                            "必要なら追加のツール呼び出しも可能です。情報源のURLは `[タイトル](URL)` で明記してください。\n\n"
+                            + "\n\n".join(tool_outputs)
+                        ),
+                    })
+                    continue
+
+                # Final round: strip any stray tool_call tags
+                final_text = strip_tool_calls(round_content) if use_web else round_content
+                with chat_jobs_lock:
+                    job = chat_jobs.get(job_id)
+                    if job and job["status"] == "running":
+                        job["content"] = final_text
+                        job["status"] = "cancelled" if job["cancel"] else "done"
+                        job["status_label"] = ""
+                        job["elapsed_sec"] = round(time.perf_counter() - job["t0"], 2)
+                return
+
             with chat_jobs_lock:
                 job = chat_jobs.get(job_id)
                 if job and job["status"] == "running":
                     job["status"] = "cancelled" if job["cancel"] else "done"
+                    job["status_label"] = ""
                     job["elapsed_sec"] = round(time.perf_counter() - job["t0"], 2)
         except Exception as e:
             with chat_jobs_lock:
@@ -476,8 +632,10 @@ def make_handler(state: ForkMindState):
                     snap = {
                         "id": job["id"],
                         "status": job["status"],
+                        "status_label": job.get("status_label", ""),
                         "content": job["content"],
                         "reasoning": job["reasoning"],
+                        "tool_events": list(job.get("tool_events") or []),
                         "chunks": job["chunks"],
                         "elapsed_sec": round(time.perf_counter() - job["t0"], 2) if job["status"] == "running" else job["elapsed_sec"],
                         "error": job["error"],
@@ -916,8 +1074,10 @@ def make_handler(state: ForkMindState):
                     chat_jobs[job_id] = {
                         "id": job_id,
                         "status": "running",
+                        "status_label": "開始中...",
                         "content": "",
                         "reasoning": "",
+                        "tool_events": [],
                         "chunks": 0,
                         "error": None,
                         "cancel": False,

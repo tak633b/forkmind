@@ -396,8 +396,8 @@ def main() -> None:
         tgt = torch.tensor(f_ids[pos + 1 : pos + BLOCK_SIZE], device=device, dtype=torch.long)
 
         rel = pos - r_start
-        t_vals = item["top_vals"][rel + 1 : rel + BLOCK_SIZE].float().to(device)
-        t_idx = item["top_idx"][rel + 1 : rel + BLOCK_SIZE].long().to(device)
+        t_vals = item["top_vals"][rel : rel + BLOCK_SIZE - 1].float().to(device)
+        t_idx = item["top_idx"][rel : rel + BLOCK_SIZE - 1].long().to(device)
 
         emb = F.embedding(blk, embed_w)
         hid = draft.forward_hidden(emb, h_ctx)

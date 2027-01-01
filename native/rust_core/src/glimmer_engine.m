@@ -108,9 +108,12 @@ static inline float bf16_to_f32(uint16_t b) {
     id<MTLComputePipelineState> p_q4_m1;
     id<MTLComputePipelineState> p_q6_m1;
     id<MTLComputePipelineState> p_q8_m1;
+    id<MTLComputePipelineState> p_q2_m8;
+    id<MTLComputePipelineState> p_q3_m8;
+    id<MTLComputePipelineState> p_q4_m8;
+    id<MTLComputePipelineState> p_q8_m8;
     id<MTLComputePipelineState> p_q2_mm;
     id<MTLComputePipelineState> p_q3_mm;
-    id<MTLComputePipelineState> p_q4_m8;
     id<MTLComputePipelineState> p_q4_mm;
     id<MTLComputePipelineState> p_q6_mm;
     id<MTLComputePipelineState> p_q8_mm;
@@ -285,17 +288,23 @@ void *fm_glimmer_create(
         m->p_q6_m1      = g_load_pso(dev, lib, @"forkmind_q6_gemv_bf16_vec4");
         m->p_q8_m1      = g_load_pso(dev, lib, @"forkmind_q8_gemv_bf16_vec4");
         if (m->is_m5) {
+            m->p_q2_m8  = g_load_pso(dev, lib, @"forkmind_q2_verify_bf16_nax");
+            m->p_q3_m8  = g_load_pso(dev, lib, @"forkmind_q3_verify_bf16_nax");
+            m->p_q4_m8  = g_load_pso(dev, lib, @"forkmind_q4_verify_bf16_nax_m8");
+            m->p_q8_m8  = g_load_pso(dev, lib, @"forkmind_q8_verify_bf16_nax");
             m->p_q2_mm  = g_load_pso(dev, lib, @"forkmind_q2_verify_bf16_nax");
             m->p_q3_mm  = g_load_pso(dev, lib, @"forkmind_q3_verify_bf16_nax");
-            m->p_q4_m8  = g_load_pso(dev, lib, @"forkmind_q4_verify_bf16_nax_m8");
             m->p_q4_mm  = g_load_pso(dev, lib, @"forkmind_q4_verify_bf16_nax");
             m->p_q6_mm  = g_load_pso(dev, lib, @"forkmind_q6_verify_bf16_nax");
             m->p_q8_mm  = g_load_pso(dev, lib, @"forkmind_q8_verify_bf16_nax");
         } else {
-            // M1 / M2 / M3 / M4: use native hardware simdgroup_half8x8 MMA (3-4x faster than NAX emulation!)
+            // M1 / M2 / M3 / M4: zero-bank-conflict BN=32 hardware simdgroup_half8x8 MMA
+            m->p_q2_m8  = g_load_pso(dev, lib, @"forkmind_q2_verify_bf16_mma");
+            m->p_q3_m8  = g_load_pso(dev, lib, @"forkmind_q3_verify_bf16_mma");
+            m->p_q4_m8  = g_load_pso(dev, lib, @"forkmind_q4_verify_bf16_mma");
+            m->p_q8_m8  = g_load_pso(dev, lib, @"forkmind_q8_verify_bf16_mma");
             m->p_q2_mm  = g_load_pso(dev, lib, @"forkmind_q2_verify_bf16_mma");
             m->p_q3_mm  = g_load_pso(dev, lib, @"forkmind_q3_verify_bf16_mma");
-            m->p_q4_m8  = g_load_pso(dev, lib, @"forkmind_q4_verify_bf16_mma");
             m->p_q4_mm  = g_load_pso(dev, lib, @"forkmind_q4_verify_bf16_mma");
             m->p_q6_mm  = g_load_pso(dev, lib, @"forkmind_q6_verify_bf16_nax");
             m->p_q8_mm  = g_load_pso(dev, lib, @"forkmind_q8_verify_bf16_mma");
@@ -748,7 +757,7 @@ static inline void enc_q4_m(
         [enc setBuffer:lin->b offset:0 atIndex:3];
         [enc setBuffer:y offset:y_off atIndex:4];
         [enc setBytes:&qp length:sizeof(qp) atIndex:5];
-        [enc dispatchThreadgroups:MTLSizeMake((N + 63) / 64, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake((N + 31) / 32, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     } else if (lin->bits == 2 || lin->bits == 3) {
         id<MTLComputePipelineState> pso = (lin->bits == 2) ? m->p_q2_mm : m->p_q3_mm;
         [enc setComputePipelineState:pso];

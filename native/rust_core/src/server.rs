@@ -284,7 +284,8 @@ pub fn run_server(
             // Blood Cognitive Hooks: wake SleepController & plan PHOTON KV slot
             let _ = blood_ffi::sleep_step(5, 0, 1, 1);
             let _ = blood_ffi::truth_guard(1, 3, 0, 1);
-            let prompt_ids = tokenizer.encode_chat(sys_msg.as_deref(), &user_msg);
+            let use_reasoning = extract_json_bool(&body, "\"reasoning\"");
+            let prompt_ids = tokenizer.encode_chat(sys_msg.as_deref(), &user_msg, use_reasoning);
             let _plan = photon.admit_agent(req_counter, (prompt_ids.len() + max_tokens) as u32);
 
             let created = SystemTime::now()

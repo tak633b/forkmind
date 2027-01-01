@@ -1312,8 +1312,8 @@ kernel void forkmind_q4_gemm_bf16_m8(
 
 // ---------------------------------------------------------------------------
 // 14d. Apple M5 NAX (Neural Accelerator) Metal 4.0 Q4/Q6/Q8 BF16 Verify GEMM
-//      Uses Metal 4.0 mpp::tensor_ops::matmul2d<16, 64, 64> with
-//      relaxed_precision=true + vectorized bfloat4 B_tg stores + execution_simdgroups<4>.
+//      4-bit uses BN=32, BK=64, execution_simdgroups<2> (64 threads/TG):
+//      2x more threadgroups across all 40 M5 Max cores + 6 KB TG mem (2x occupancy)!
 // ---------------------------------------------------------------------------
 kernel void forkmind_q4_verify_bf16_nax(
     device const bfloat*  x       [[buffer(0)]],  // [M, K]
@@ -1325,7 +1325,7 @@ kernel void forkmind_q4_verify_bf16_nax(
     uint                  tile    [[threadgroup_position_in_grid]],
     uint                  tid     [[thread_index_in_threadgroup]]
 ) {
-    uint n_base = tile * 64;
+    uint n_base = tile * 32;
     if (n_base >= p.N) return;
 
     uint M = min(p.M, 16u);
@@ -1333,34 +1333,134 @@ kernel void forkmind_q4_verify_bf16_nax(
     uint k_u2 = K >> 4;
     uint k_groups = K >> 6;
 
+    // 16 x 64 A_tg (2 KB) + 32 x 64 B_tg (4 KB) = 6 KB total -> max occupancy!
     threadgroup bfloat A_tg[16 * 64];
-    threadgroup bfloat B_tg[64 * 64];
+    threadgroup bfloat B_tg[32 * 64];
 
     constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
-        16, 64, 64, false, true, true,
+        16, 32, 64, false, true, true,
         mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
-    mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroups<4>> gemm_op;
+    mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroups<2>> gemm_op;
 
     auto tA = metal::tensor<threadgroup bfloat, metal::extents<int, 64, 16>, metal::tensor_inline>(A_tg, metal::extents<int, 64, 16>());
-    auto tB = metal::tensor<threadgroup bfloat, metal::extents<int, 64, 64>, metal::tensor_inline>(B_tg, metal::extents<int, 64, 64>());
+    auto tB = metal::tensor<threadgroup bfloat, metal::extents<int, 64, 32>, metal::tensor_inline>(B_tg, metal::extents<int, 64, 32>());
     auto ct_c = gemm_op.get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>();
     #pragma clang loop unroll(full)
     for (int i = 0; i < ct_c.get_capacity(); ++i) {
         if (ct_c.is_valid_element(i)) ct_c[i] = 0.0f;
     }
 
-    uint a_row = tid >> 3;
-    uint a_col8 = (tid & 7) * 8;
-    uint n_off = tid >> 1;
-    uint k_half = (tid & 1) * 32;
+    // 64 threads load 16 x 64 A_tg = 16 bf16/thread (4 x bfloat4)
+    uint a_row = tid >> 2;         // 0..15
+    uint a_col16 = (tid & 3) * 16; // 0, 16, 32, 48
+    // 64 threads load 32 x 64 B_tg = 32 weights/thread (1 x uint4)
+    uint n_off = tid >> 1;         // 0..31
+    uint k_half = (tid & 1) * 32;  // 0 or 32
+    uint n_idx = n_base + n_off;
+    bool valid_n = (n_idx < p.N);
+
+    for (uint kb = 0; kb < K; kb += 64) {
+        if (a_row < M && (kb + a_col16 + 15) < K) {
+            device const bfloat4* xp = (device const bfloat4*)(x + (size_t)a_row * K + kb + a_col16);
+            threadgroup bfloat4* ap = (threadgroup bfloat4*)(A_tg + a_row * 64 + a_col16);
+            ap[0] = xp[0]; ap[1] = xp[1]; ap[2] = xp[2]; ap[3] = xp[3];
+        } else {
+            for (uint c = 0; c < 16; ++c) {
+                A_tg[a_row * 64 + a_col16 + c] = (a_row < M && (kb + a_col16 + c) < K)
+                    ? x[(size_t)a_row * K + kb + a_col16 + c]
+                    : bfloat(0.0f);
+            }
+        }
+
+        threadgroup bfloat4* dst4 = (threadgroup bfloat4*)(B_tg + n_off * 64 + k_half);
+        if (valid_n) {
+            uint g_idx = kb >> 6;
+            float sc = float(scales[(size_t)n_idx * k_groups + g_idx]);
+            float bi = float(biases[(size_t)n_idx * k_groups + g_idx]);
+            uint u2_base = (kb >> 4) + (tid & 1) * 2;
+            uint4 pk = *(const device uint4*)(w_q + (size_t)n_idx * k_u2 + u2_base);
+            #pragma clang loop unroll(full)
+            for (uint w = 0; w < 4; ++w) {
+                uint32_t v = pk[w];
+                float4 qa = float4(float((v >>  0) & 0xFu), float((v >>  4) & 0xFu),
+                                   float((v >>  8) & 0xFu), float((v >> 12) & 0xFu));
+                float4 qb = float4(float((v >> 16) & 0xFu), float((v >> 20) & 0xFu),
+                                   float((v >> 24) & 0xFu), float((v >> 28) & 0xFu));
+                dst4[w * 2 + 0] = bfloat4(fma(qa, sc, bi));
+                dst4[w * 2 + 1] = bfloat4(fma(qb, sc, bi));
+            }
+        } else {
+            #pragma clang loop unroll(full)
+            for (uint w = 0; w < 8; ++w) dst4[w] = bfloat4(bfloat(0.0f));
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        gemm_op.run(tA, tB, ct_c);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < ct_c.get_capacity(); ++i) {
+        if (ct_c.is_valid_element(i)) {
+            auto idx = ct_c.get_multidimensional_index(i);
+            uint col = n_base + uint(idx[0]);
+            uint row = uint(idx[1]);
+            if (row < M && col < p.N) {
+                y[(size_t)row * p.N + col] = bfloat(ct_c[i]);
+            }
+        }
+    }
+}
+
+// 4-bit M<=8 Fast Path: matmul2d_descriptor(8, 32, 64) -> half A_tg, half NAX compute!
+kernel void forkmind_q4_verify_bf16_nax_m8(
+    device const bfloat*  x       [[buffer(0)]],  // [M, K]
+    device const uint2*   w_q     [[buffer(1)]],  // [N, K/16]
+    device const bfloat*  scales  [[buffer(2)]],  // [N, K/64]
+    device const bfloat*  biases  [[buffer(3)]],  // [N, K/64]
+    device bfloat*        y       [[buffer(4)]],  // [M, N]
+    constant QmmParams&   p       [[buffer(5)]],
+    uint                  tile    [[threadgroup_position_in_grid]],
+    uint                  tid     [[thread_index_in_threadgroup]]
+) {
+    uint n_base = tile * 32;
+    if (n_base >= p.N) return;
+
+    uint M = min(p.M, 8u);
+    uint K = p.K;
+    uint k_u2 = K >> 4;
+    uint k_groups = K >> 6;
+
+    // 8 x 64 A_tg (1 KB) + 32 x 64 B_tg (4 KB) = 5 KB total!
+    threadgroup bfloat A_tg[8 * 64];
+    threadgroup bfloat B_tg[32 * 64];
+
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        8, 32, 64, false, true, true,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroups<2>> gemm_op;
+
+    auto tA = metal::tensor<threadgroup bfloat, metal::extents<int, 64, 8>, metal::tensor_inline>(A_tg, metal::extents<int, 64, 8>());
+    auto tB = metal::tensor<threadgroup bfloat, metal::extents<int, 64, 32>, metal::tensor_inline>(B_tg, metal::extents<int, 64, 32>());
+    auto ct_c = gemm_op.get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>();
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < ct_c.get_capacity(); ++i) {
+        if (ct_c.is_valid_element(i)) ct_c[i] = 0.0f;
+    }
+
+    // 64 threads load 8 x 64 A_tg = 8 bf16/thread (2 x bfloat4)
+    uint a_row = tid >> 3;        // 0..7
+    uint a_col8 = (tid & 7) * 8;  // 0, 8, ..., 56
+    uint n_off = tid >> 1;        // 0..31
+    uint k_half = (tid & 1) * 32; // 0 or 32
     uint n_idx = n_base + n_off;
     bool valid_n = (n_idx < p.N);
 
     for (uint kb = 0; kb < K; kb += 64) {
         if (a_row < M && (kb + a_col8 + 7) < K) {
             device const bfloat4* xp = (device const bfloat4*)(x + (size_t)a_row * K + kb + a_col8);
-            *((threadgroup bfloat4*)(A_tg + a_row * 64 + a_col8))     = xp[0];
-            *((threadgroup bfloat4*)(A_tg + a_row * 64 + a_col8 + 4)) = xp[1];
+            threadgroup bfloat4* ap = (threadgroup bfloat4*)(A_tg + a_row * 64 + a_col8);
+            ap[0] = xp[0]; ap[1] = xp[1];
         } else {
             for (uint c = 0; c < 8; ++c) {
                 A_tg[a_row * 64 + a_col8 + c] = (a_row < M && (kb + a_col8 + c) < K)
@@ -2155,11 +2255,15 @@ kernel void forkmind_topk16_pend_bf16(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // Compute exact softmax denominator sum(exp(logit - max_logit)) for PEND confidence c_t
-    float max_l = g_max_logit;
+    // Compute exact softmax denominator with Muse-Glimmer output_multiplier (0.196116135) + softcap (20.0)
+    // so Blood PEND r_t and c_t reflect the model's TRUE probability distribution!
+    constexpr float kOutMult = 0.19611613513818404f;
+    constexpr float kSoftCap = 20.0f;
+    float max_l = tanh((g_max_logit * kOutMult) / kSoftCap) * kSoftCap;
     float local_sum = 0.0f;
     for (uint i = tid; i < p.vocab_size; i += tg_sz) {
-        local_sum += exp(float(lr[i]) - max_l);
+        float sc_l = tanh((float(lr[i]) * kOutMult) / kSoftCap) * kSoftCap;
+        local_sum += exp(sc_l - max_l);
     }
     float sg_s = simd_sum(local_sum);
     if (lane == 0) s_v[sg_id] = sg_s;
@@ -2172,9 +2276,9 @@ kernel void forkmind_topk16_pend_bf16(
         if (lane == 0) {
             float p1 = (total_exp > 0.0f) ? (1.0f / total_exp) : 0.0f;
             c_vals[row] = p1;
-            // Exact PEND Eq. 2: r_t = 1 - p(draft_t) / p(top1_t) = 1 - exp(logit[draft_t] - max_l)
+            // Exact PEND Eq. 2: r_t = 1 - p(draft_t) / p(top1_t) on true scaled+softcapped logits
             uint32_t dtok = verify_ids[row + 1];
-            float d_logit = (dtok < p.vocab_size) ? float(lr[dtok]) : -INFINITY;
+            float d_logit = (dtok < p.vocab_size) ? (tanh((float(lr[dtok]) * kOutMult) / kSoftCap) * kSoftCap) : -INFINITY;
             float ratio = exp(d_logit - max_l);
             r_vals[row] = clamp(1.0f - ratio, 0.0f, 1.0f);
         }

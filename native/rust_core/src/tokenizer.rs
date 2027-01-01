@@ -353,25 +353,31 @@ impl BpeTokenizer {
         ids
     }
 
-    /// Format a Muse-Glimmer-1.5 chat prompt into token IDs.
-    pub fn encode_chat(&self, system: Option<&str>, user_prompt: &str) -> Vec<u32> {
+    /// Format a Muse-Glimmer-1.5 chat prompt into exact official token IDs.
+    /// When `reasoning` is false, appends ` to=user<|message|>` (`[328, 76976, 200023]`)
+    /// so Glimmer responds directly in the user's language (matching `reasoning_effort="none"`).
+    pub fn encode_chat(&self, system: Option<&str>, user_prompt: &str, reasoning: bool) -> Vec<u32> {
         let mut ids = Vec::new();
-        ids.push(200000); // <|bos|>
+        ids.push(200000); // <|begin_of_text|>
         if let Some(sys) = system {
-            ids.push(200022); // role start
-            ids.extend(self.encode_text("system"));
-            ids.push(200023); // content start
+            ids.push(200022); // <|start|>
+            ids.push(15651);  // system
+            ids.push(200023); // <|message|>
             ids.extend(self.encode_text(sys));
-            ids.push(200008); // turn end
+            ids.push(200008); // <|eot|>
         }
-        ids.push(200022);
-        ids.extend(self.encode_text("user"));
-        ids.push(200023);
+        ids.push(200022); // <|start|>
+        ids.push(1556);   // user
+        ids.push(200023); // <|message|>
         ids.extend(self.encode_text(user_prompt));
-        ids.push(200008);
-        ids.push(200022);
-        ids.extend(self.encode_text("assistant"));
-        ids.push(200023);
+        ids.push(200008); // <|eot|>
+        ids.push(200022); // <|start|>
+        ids.push(140680); // assistant
+        if !reasoning {
+            ids.push(328);    // " to"
+            ids.push(76976);  // "=user"
+            ids.push(200023); // <|message|>
+        }
         ids
     }
 }

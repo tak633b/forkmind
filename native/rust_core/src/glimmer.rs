@@ -482,7 +482,9 @@ impl GlimmerEngine {
                 // Blood 0.0.29 FFI PEND verification (~127 ns!)
                 // Note: top1[0..n_draft] predicts positions 1..n_draft; top1[n_draft] is bonus!
                 let (tau_high, tau_mid, conf_low, conf_margin, max_resc) = if use_pend {
-                    (0.45f32, 0.80f32, 0.60f32, 0.25f32, 4i32)
+                    // Calibrated PEND (arXiv:2612.46503v1): rescues high-probability particle/synonym ties
+                    // (p(draft) >= 0.35 * p(top1)) when subsequent tokens confirm alignment!
+                    (0.65f32, 0.70f32, 0.50f32, 0.30f32, 3i32)
                 } else {
                     // Exact lossless greedy verification
                     (-1.0f32, -1.0f32, -1.0f32, -1.0f32, 0i32)

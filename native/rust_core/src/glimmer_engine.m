@@ -221,7 +221,7 @@ void *fm_glimmer_create(
         m->p_q4_m1      = g_load_pso(dev, lib, @"forkmind_q4_gemv_bf16_vec4");
         m->p_q6_m1      = g_load_pso(dev, lib, @"forkmind_q6_gemv_bf16_vec4");
         m->p_q8_m1      = g_load_pso(dev, lib, @"forkmind_q8_gemv_bf16_vec4");
-        m->p_q4_m8      = g_load_pso(dev, lib, @"forkmind_q4_gemm_bf16_m8");
+        m->p_q4_m8      = g_load_pso(dev, lib, @"forkmind_q4_verify_bf16_nax_m8");
         m->p_q4_mm      = g_load_pso(dev, lib, @"forkmind_q4_verify_bf16_nax");
         m->p_q6_mm      = g_load_pso(dev, lib, @"forkmind_q6_verify_bf16_nax");
         m->p_q8_mm      = g_load_pso(dev, lib, @"forkmind_q8_verify_bf16_nax");
@@ -543,10 +543,17 @@ static inline void enc_q4_m(
             [enc setBytes:&qp length:sizeof(qp) atIndex:5];
             [enc dispatchThreadgroups:MTLSizeMake((N + 7) / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         }
+    } else if (lin->bits == 4) {
+        [enc setComputePipelineState:(M <= 8) ? m->p_q4_m8 : m->p_q4_mm];
+        [enc setBuffer:x offset:x_off atIndex:0];
+        [enc setBuffer:lin->w offset:0 atIndex:1];
+        [enc setBuffer:lin->s offset:0 atIndex:2];
+        [enc setBuffer:lin->b offset:0 atIndex:3];
+        [enc setBuffer:y offset:y_off atIndex:4];
+        [enc setBytes:&qp length:sizeof(qp) atIndex:5];
+        [enc dispatchThreadgroups:MTLSizeMake((N + 31) / 32, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
     } else {
-        id<MTLComputePipelineState> pso = (lin->bits == 6) ? m->p_q6_mm
-                                        : (lin->bits == 8) ? m->p_q8_mm
-                                                           : m->p_q4_mm;
+        id<MTLComputePipelineState> pso = (lin->bits == 6) ? m->p_q6_mm : m->p_q8_mm;
         [enc setComputePipelineState:pso];
         [enc setBuffer:x offset:x_off atIndex:0];
         [enc setBuffer:lin->w offset:0 atIndex:1];

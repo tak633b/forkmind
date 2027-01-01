@@ -498,7 +498,7 @@ def make_handler(state: ForkMindState):
                             if r_delta or c_delta:
                                 if c_delta:
                                     round_content += c_delta
-                                    if use_web and ("<tool_call" in round_content):
+                                    if use_web and ("[[SEARCH:" in round_content or "[[FETCH:" in round_content or "<tool_call" in round_content or round_content.lstrip().startswith("[[")):
                                         saw_tool_tag = True
                                 with chat_jobs_lock:
                                     job = chat_jobs.get(job_id)
@@ -509,8 +509,8 @@ def make_handler(state: ForkMindState):
                                         if c_delta:
                                             job["chunks"] += 1
                                             if saw_tool_tag:
-                                                # Hide raw <tool_call> tags while streaming
-                                                prefix = round_content.split("<tool_call", 1)[0].strip()
+                                                # Hide raw tool tags while streaming
+                                                prefix = re.split(r"\[\[\s*(?:SEARCH|FETCH)|<tool_call", round_content, maxsplit=1)[0].strip()
                                                 job["content"] = prefix
                                                 job["status_label"] = "ツール呼び出し中..."
                                             else:

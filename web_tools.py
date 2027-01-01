@@ -29,19 +29,18 @@ _URL_RE = re.compile(r"https?://[^\s<>\"'「」『』【】（）()\[\]{}、。�
 _TRAILING_PUNCT = ".,;:!?)]}」』】）〉》'\""
 
 _TOOL_CALL_RE = re.compile(r"<tool_call>\s*([\s\S]*?)\s*</tool_call>", re.IGNORECASE)
+_BRACKET_CMD_RE = re.compile(r"\[\[\s*(SEARCH|FETCH)\s*:\s*([^\]]+?)\s*\]\]", re.IGNORECASE)
 
-WEB_TOOL_SYSTEM_PROMPT = """あなたは以下のWebツールを使えます。最新情報・ニュース・不確かな事実・外部ページの詳細が必要な場合は、推測で答えずツールを呼び出してください。
+WEB_TOOL_SYSTEM_PROMPT = """あなたは以下のWeb機能を使えます。最新情報・ニュース・不確かな事実・外部ページの詳細が必要な場合は、推測で答えず以下のコマンドを出力してください。
 
-利用可能なツール:
-1. web_search: Web検索を行う
-   形式: <tool_call>{"name": "web_search", "arguments": {"query": "検索キーワード"}}</tool_call>
-2. fetch_url: 指定URLのページ本文を取得する
-   形式: <tool_call>{"name": "fetch_url", "arguments": {"url": "https://example.com"}}</tool_call>
+利用可能なコマンド:
+1. Web検索: [[SEARCH: 検索キーワード]]
+2. URL取得: [[FETCH: https://example.com]]
 
 ルール:
-- ツールを使う時は、説明文を書かずに `<tool_call>...</tool_call>` だけを出力してください。
+- Web検索やURL取得を行う時は、他の文章を一切書かずにコマンド行だけを出力してください（例: [[SEARCH: Apple M5 MacBook 最新情報]]）。
 - ユーザーのメッセージに含まれるURLの本文が `[添付URLの自動取得結果]` として既に提供されている場合は、再取得せずそのまま内容を使って回答してください。
-- Web検索やページ取得の結果を使って回答する際は、参考にした情報源を `[タイトル](URL)` 形式のMarkdownリンクで記載してください。"""
+- 検索結果や取得ページを使って回答する際は、参考にした情報源を `[タイトル](URL)` 形式のMarkdownリンクで記載してください。"""
 
 
 def extract_urls(text: str, max_urls: int = 3) -> list[str]:
@@ -292,8 +291,17 @@ def web_search(query: str, max_results: int = 5, timeout: float = 10.0) -> dict[
 
 
 def parse_web_tool_calls(text: str) -> list[dict[str, Any]]:
-    """Parse `<tool_call>{...}</tool_call>` blocks for web_search / fetch_url."""
+    """Parse `[[SEARCH: ...]]` / `[[FETCH: ...]]` (and legacy `<tool_call>`) blocks."""
     calls: list[dict[str, Any]] = []
+    for m in _BRACKET_CMD_RE.finditer(text or ""):
+        kind = m.group(1).upper()
+        val = m.group(2).strip().strip('"\'')
+        if not val:
+            continue
+        if kind == "SEARCH":
+            calls.append({"name": "web_search", "arguments": {"query": val}})
+        elif kind == "FETCH":
+            calls.append({"name": "fetch_url", "arguments": {"url": val}})
     for m in _TOOL_CALL_RE.finditer(text or ""):
         raw = m.group(1).strip()
         if raw.startswith("```"):
@@ -320,8 +328,10 @@ def parse_web_tool_calls(text: str) -> list[dict[str, Any]]:
 
 
 def strip_tool_calls(text: str) -> str:
-    """Remove `<tool_call>...</tool_call>` blocks from model output."""
-    return _TOOL_CALL_RE.sub("", text or "").strip()
+    """Remove tool command blocks from model output."""
+    out = _BRACKET_CMD_RE.sub("", text or "")
+    out = _TOOL_CALL_RE.sub("", out)
+    return out.strip()
 
 
 def format_search_results(res: dict[str, Any]) -> str:

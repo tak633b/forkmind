@@ -34,6 +34,7 @@ from compat_api import (
     responses_to_openai_request,
 )
 from dashboard import DASHBOARD_HTML
+from chat_ui import CHAT_HTML
 from embeddings import ForkMindEmbedder
 from memory_sleep import MemTSleepManager
 from ontology_sqlite import OntologySQLiteStore
@@ -392,7 +393,10 @@ def make_handler(state: ForkMindState):
             parsed = urlparse(self.path)
             path = parsed.path
             qs = parse_qs(parsed.query)
-            if path in ("/", "/ui", "/dashboard"):
+            if path in ("/", "/chat"):
+                self._send_html(CHAT_HTML)
+                return
+            if path in ("/ui", "/dashboard"):
                 self._send_html(DASHBOARD_HTML)
                 return
             if path == "/health":

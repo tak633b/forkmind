@@ -4,10 +4,34 @@ use crate::blood_ffi;
 use crate::loader::MmapSafeTensors;
 use std::ffi::{c_void, CString};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-const EOS_IDS: [i32; 3] = [200001, 200002, 200008];
+pub const EOS_IDS: [i32; 3] = [200001, 200002, 200008];
 const DFLASH_MASK_ID: u32 = 201818;
+/// Attention span of the sliding layers and of the draft. A trained property of both models
+/// (`sliding_window` in their config.json), unrelated to how long a request may be.
+const SLIDING_WINDOW: u32 = 2048;
+pub const DEFAULT_CONTEXT: u32 = 24_576;
+/// `max_position_embeddings` of both models.
+const MAX_CONTEXT: u32 = 1_048_576;
+
+/// Tokens one request may occupy (prompt + output), from `FORKMIND_CONTEXT` or the default.
+/// Each token costs 73,728 bytes of BF16 KV cache, allocated in full at load.
+pub fn context_from_env() -> u32 {
+    let value = std::env::var("FORKMIND_CONTEXT").ok();
+    parse_context(value.as_deref()).unwrap_or_else(|e| panic!("{}", e))
+}
+
+fn parse_context(value: Option<&str>) -> Result<u32, String> {
+    let Some(text) = value.map(str::trim).filter(|t| !t.is_empty()) else {
+        return Ok(DEFAULT_CONTEXT);
+    };
+    match text.parse::<u32>() {
+        Ok(n) if (256..=MAX_CONTEXT).contains(&n) => Ok(n),
+        _ => Err(format!("FORKMIND_CONTEXT must be a whole number from 256 to {}, got {:?}", MAX_CONTEXT, text)),
+    }
+}
 
 unsafe extern "C" {
     fn fm_glimmer_create(
@@ -55,7 +79,7 @@ unsafe extern "C" {
         num_layers: u32,
         num_kv_heads: u32,
         target_layer_ids: *const u32,
-    );
+    ) -> i32;
 
     fn fm_dflash_set_global(
         handle: *mut c_void,
@@ -227,6 +251,9 @@ pub struct GenerateStats {
 pub struct GlimmerEngine {
     handle: *mut c_void,
     pub has_dflash: bool,
+    /// Rows in the KV cache. Nothing wraps or checks writes past it, so callers must keep
+    /// `prompt + max_new_tokens <= context` (the last verify block ends exactly there).
+    pub context: u32,
 }
 
 unsafe impl Send for GlimmerEngine {}
@@ -241,7 +268,7 @@ impl Drop for GlimmerEngine {
 }
 
 impl GlimmerEngine {
-    pub fn load(metallib_path: &Path, model_dir: &Path, draft_dir: Option<&Path>) -> Self {
+    pub fn load(metallib_path: &Path, model_dir: &Path, draft_dir: Option<&Path>, context: u32) -> Self {
         let t_load = Instant::now();
         let shards = open_shards(model_dir);
 
@@ -256,8 +283,8 @@ impl GlimmerEngine {
                 2,      // num_kv_heads
                 128,    // head_dim
                 202048, // vocab_size
-                2048,   // max_seq
-                2048,   // sliding_window
+                context, // max_seq
+                SLIDING_WINDOW,
             )
         };
         assert!(!handle.is_null(), "fm_glimmer_create failed");
@@ -316,7 +343,8 @@ impl GlimmerEngine {
         if let Some(ddir) = draft_dir {
             let dshards = open_shards(ddir);
             let target_ids: [u32; 5] = [1, 13, 25, 37, 49];
-            unsafe { fm_dflash_init(handle, 5, 8, target_ids.as_ptr()) };
+            let ready = unsafe { fm_dflash_init(handle, 5, 8, target_ids.as_ptr()) };
+            assert!(ready != 0, "fm_dflash_init failed: no memory for a {}-token draft KV cache", context);
 
             let (fc_w, fc_wl) = find_tensor(&dshards, "fc.weight");
             let (fc_s, fc_sl) = find_tensor(&dshards, "fc.scales");
@@ -376,15 +404,17 @@ impl GlimmerEngine {
             t_load.elapsed().as_secs_f64()
         );
 
-        Self { handle, has_dflash }
+        Self { handle, has_dflash, context }
     }
 
+    /// Setting `stop` ends generation before the next GPU pass (prefill chunk or decode round).
     pub fn generate<F>(
         &mut self,
         prompt_ids: &[u32],
         max_new_tokens: usize,
         block_size: u32,
         use_pend: bool,
+        stop: &AtomicBool,
         mut on_tokens: F,
     ) -> GenerateStats
     where
@@ -399,7 +429,7 @@ impl GlimmerEngine {
 
         // Batched prefill in chunks of 16!
         let mut idx = 0usize;
-        while idx < prompt_ids.len() {
+        while idx < prompt_ids.len() && !stop.load(Ordering::Relaxed) {
             let chunk_end = (idx + 16).min(prompt_ids.len());
             let chunk = &prompt_ids[idx..chunk_end];
             let is_last = chunk_end == prompt_ids.len();
@@ -470,7 +500,7 @@ impl GlimmerEngine {
         if !self.has_dflash || block_size <= 1 {
             // Pure AR decode
             let mut cur_tok = first_tok;
-            while out_ids.len() < max_new_tokens {
+            while out_ids.len() < max_new_tokens && !stop.load(Ordering::Relaxed) {
                 let tid = cur_tok as u32;
                 let mut top1 = [0i32; 1];
                 let mut gms = 0.0f64;
@@ -508,7 +538,7 @@ impl GlimmerEngine {
             let mut pending_ctx_rows: u32 = 0; // Prompt ctx already ingested during prefill
             let mut cur_bs: u32 = if block_size >= 16 { 8 } else { block_size };
             let mut ema_acc: f32 = 2.5;
-            while out_ids.len() < max_new_tokens {
+            while out_ids.len() < max_new_tokens && !stop.load(Ordering::Relaxed) {
                 let remain = max_new_tokens - out_ids.len();
                 let bs = (cur_bs as usize).min(remain + 1).min(16) as u32;
                 if bs <= 1 {
@@ -660,8 +690,8 @@ pub fn run_native_generate(
     block_size: u32,
     use_pend: bool,
 ) -> Vec<i32> {
-    let mut engine = GlimmerEngine::load(metallib_path, model_dir, draft_dir);
-    let stats = engine.generate(prompt_ids, max_new_tokens, block_size, use_pend, |_| {});
+    let mut engine = GlimmerEngine::load(metallib_path, model_dir, draft_dir, context_from_env());
+    let stats = engine.generate(prompt_ids, max_new_tokens, block_size, use_pend, &AtomicBool::new(false), |_| {});
     let gen_n = stats.tokens.len().saturating_sub(1);
     println!(
         "[ForkMind v4 Native] Prefilled {} tok in {:.2}s ({:.1} tok/s)",
@@ -694,4 +724,20 @@ pub fn run_native_generate(
     }
     println!("GENERATED_IDS={:?}", stats.tokens);
     stats.tokens
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn context_defaults_and_can_be_set_from_outside() {
+        assert_eq!(parse_context(None), Ok(24_576));
+        assert_eq!(parse_context(Some("")), Ok(24_576));
+        assert_eq!(parse_context(Some(" 8192 ")), Ok(8192));
+        assert_eq!(parse_context(Some("1048576")), Ok(1_048_576));
+        for bad in ["0", "255", "1048577", "-1", "24k", "99999999999"] {
+            assert!(parse_context(Some(bad)).unwrap_err().contains("FORKMIND_CONTEXT"), "{}", bad);
+        }
+    }
 }

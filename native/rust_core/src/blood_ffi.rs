@@ -117,3 +117,19 @@ pub fn truth_guard(
 ) -> u32 {
     unsafe { forkmind_truth_guard(current_state, requested_state, origin_is_bg, has_evidence) }
 }
+
+/// Registers the current thread with the Blood runtime for as long as the guard lives.
+pub struct ThreadGuard;
+
+impl ThreadGuard {
+    pub fn enter() -> Self {
+        unsafe { blood_thread_enter() };
+        Self
+    }
+}
+
+impl Drop for ThreadGuard {
+    fn drop(&mut self) {
+        unsafe { blood_thread_leave() };
+    }
+}

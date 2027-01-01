@@ -33,7 +33,7 @@ typedef struct {
 typedef struct { uint32_t M, H, num_slots, slot_idx; } TapHiddenParams;
 typedef struct { uint32_t M, H, group_size, stage, add_to_out; } DynConvParams;
 typedef struct { uint32_t dim; float eps; } HeadRmsParams;
-typedef struct { uint32_t vocab_size; } ArgmaxParams;
+typedef struct { uint32_t vocab_size; uint32_t compute_pend; } ArgmaxParams;
 typedef struct { uint32_t M, FFN; } SwigluSplitParams;
 typedef struct { uint32_t M, q_dim, kv_dim; } SplitQkvgParams;
 
@@ -71,6 +71,8 @@ typedef struct {
     id<MTLBuffer> mlp_conv_proj;  // BF16 [1664, H]
     Q4Linear q, k, v, o;
     Q4Linear mlp_gate, mlp_up, mlp_down;
+    Q4Linear mlp_gate_up;
+    bool has_fused_mlp;
     id<MTLBuffer> k_cache;
     id<MTLBuffer> v_cache;
 } DFlashLayer;
@@ -455,13 +457,13 @@ void fm_dflash_set_global(
 ) {
     @autoreleasepool {
         FmGlimmerObj *m = (__bridge FmGlimmerObj *)handle;
-        m->df_fc.w        = mk_buf(m->dev, fc_w, fc_wl);
-        m->df_fc.s        = mk_buf(m->dev, fc_s, fc_sl);
-        m->df_fc.b        = mk_buf(m->dev, fc_b, fc_bl);
+        m->df_fc.w        = mk_priv_buf(m->dev, m->queue, fc_w, fc_wl);
+        m->df_fc.s        = mk_priv_buf(m->dev, m->queue, fc_s, fc_sl);
+        m->df_fc.b        = mk_priv_buf(m->dev, m->queue, fc_b, fc_bl);
         m->df_fc.bits     = detect_qbits(fc_wl, fc_sl);
-        m->df_hidden_norm = mk_buf(m->dev, hnorm, hnorm_l);
-        m->df_final_norm  = mk_buf(m->dev, fnorm, fnorm_l);
-        m->df_sel_hproj   = mk_buf(m->dev, hproj, hproj_l);
+        m->df_hidden_norm = mk_priv_buf(m->dev, m->queue, hnorm, hnorm_l);
+        m->df_final_norm  = mk_priv_buf(m->dev, m->queue, fnorm, fnorm_l);
+        m->df_sel_hproj   = mk_priv_buf(m->dev, m->queue, hproj, hproj_l);
         m->df_pred_cb = (uint16_t *)malloc(pred_l);
         memcpy(m->df_pred_cb, pred_cb, pred_l);
         m->df_succ_cb = (uint16_t *)malloc(succ_l);
@@ -488,9 +490,9 @@ void fm_dflash_set_layer_proj(
             case 6: dst = &L->mlp_down; break;
             default: return;
         }
-        dst->w = mk_buf(m->dev, w, wl);
-        dst->s = mk_buf(m->dev, s, sl);
-        dst->b = mk_buf(m->dev, b, bl);
+        dst->w = mk_priv_buf(m->dev, m->queue, w, wl);
+        dst->s = mk_priv_buf(m->dev, m->queue, s, sl);
+        dst->b = mk_priv_buf(m->dev, m->queue, b, bl);
         dst->bits = detect_qbits(wl, sl);
     }
 }
@@ -503,7 +505,7 @@ void fm_dflash_set_layer_dense(
     @autoreleasepool {
         FmGlimmerObj *m = (__bridge FmGlimmerObj *)handle;
         DFlashLayer *L = &m->df_layers[layer_idx];
-        id<MTLBuffer> buf = mk_buf(m->dev, w, wl);
+        id<MTLBuffer> buf = mk_priv_buf(m->dev, m->queue, w, wl);
         switch (tensor_kind) {
             case 0: L->in_norm = buf; break;
             case 1: L->post_attn_norm = buf; break;
@@ -550,6 +552,24 @@ void fm_glimmer_finalize_fusion(void *handle) {
                 L->has_fused_mlp = true;
                 L->mlp_gate.w = nil; L->mlp_gate.s = nil; L->mlp_gate.b = nil;
                 L->mlp_up.w = nil;   L->mlp_up.s = nil;   L->mlp_up.b = nil;
+            }
+        }
+        // Also fuse DFlash-2 Draft MLP Gate + Up into GPU-Private buffers (saves 5 Q4 dispatches/round!)
+        if (m->has_dflash) {
+            for (uint32_t l = 0; l < m->df_num_layers; ++l) {
+                DFlashLayer *DL = &m->df_layers[l];
+                if (DL->mlp_gate.w && DL->mlp_up.w && DL->mlp_gate.bits == DL->mlp_up.bits) {
+                    id<MTLBuffer> ws[2] = { DL->mlp_gate.w, DL->mlp_up.w };
+                    id<MTLBuffer> ss[2] = { DL->mlp_gate.s, DL->mlp_up.s };
+                    id<MTLBuffer> bs[2] = { DL->mlp_gate.b, DL->mlp_up.b };
+                    DL->mlp_gate_up.w = concat_priv_bufs(m->dev, m->queue, ws, 2);
+                    DL->mlp_gate_up.s = concat_priv_bufs(m->dev, m->queue, ss, 2);
+                    DL->mlp_gate_up.b = concat_priv_bufs(m->dev, m->queue, bs, 2);
+                    DL->mlp_gate_up.bits = DL->mlp_gate.bits;
+                    DL->has_fused_mlp = true;
+                    DL->mlp_gate.w = nil; DL->mlp_gate.s = nil; DL->mlp_gate.b = nil;
+                    DL->mlp_up.w = nil;   DL->mlp_up.s = nil;   DL->mlp_up.b = nil;
+                }
             }
         }
     }
@@ -647,7 +667,7 @@ static inline void enc_q4_m(
         [enc setBuffer:lin->b offset:0 atIndex:3];
         [enc setBuffer:y offset:y_off atIndex:4];
         [enc setBytes:&qp length:sizeof(qp) atIndex:5];
-        [enc dispatchThreadgroups:MTLSizeMake((N + 63) / 64, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake((N + 31) / 32, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
     }
 }
 
@@ -665,7 +685,7 @@ static inline void enc_dense_m(
     [enc setBuffer:w offset:0 atIndex:1];
     [enc setBuffer:y offset:y_off atIndex:2];
     [enc setBytes:&qp length:sizeof(qp) atIndex:3];
-    [enc dispatchThreadgroups:MTLSizeMake((N + 3) / 4, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    [enc dispatchThreadgroups:MTLSizeMake((N + 7) / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 }
 
 static inline void enc_dflash_ingest_ctx(
@@ -931,7 +951,7 @@ int32_t fm_glimmer_forward_batch(
 
             enc_q4_m(enc, m, m->b_norm, 0, &m->lm_head, m->b_logits, 0, lm_rows, H, m->vocab_size);
 
-            ArgmaxParams ap = { m->vocab_size };
+            ArgmaxParams ap = { m->vocab_size, (lm_rows > 1) ? 1u : 0u };
             [enc setComputePipelineState:m->p_topk];
             [enc setBuffer:m->b_logits offset:0 atIndex:0];
             [enc setBuffer:m->b_top1 offset:0 atIndex:1];
@@ -1121,16 +1141,26 @@ int32_t fm_dflash_propose(
             [enc setBytes:&cp_prep length:sizeof(cp_prep) atIndex:4];
             [enc dispatchThreads:MTLSizeMake(H, L, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
-            enc_q4_m(enc, m, m->df_b_xconv, 0, &DL->mlp_gate, m->b_mgate, 0, L, H, FFN);
-            enc_q4_m(enc, m, m->df_b_xconv, 0, &DL->mlp_up, m->b_mup, 0, L, H, FFN);
+            if (DL->has_fused_mlp) {
+                enc_q4_m(enc, m, m->df_b_xconv, 0, &DL->mlp_gate_up, m->b_mgate_up, 0, L, H, 2 * FFN);
+                SwigluSplitParams ssp = { L, FFN };
+                [enc setComputePipelineState:m->p_swi_split];
+                [enc setBuffer:m->b_mgate_up offset:0 atIndex:0];
+                [enc setBuffer:m->b_mgate offset:0 atIndex:1];
+                [enc setBytes:&ssp length:sizeof(ssp) atIndex:2];
+                [enc dispatchThreads:MTLSizeMake(FFN, L, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            } else {
+                enc_q4_m(enc, m, m->df_b_xconv, 0, &DL->mlp_gate, m->b_mgate, 0, L, H, FFN);
+                enc_q4_m(enc, m, m->df_b_xconv, 0, &DL->mlp_up, m->b_mup, 0, L, H, FFN);
 
-            uint32_t total_ffn = L * FFN;
-            [enc setComputePipelineState:m->p_swi];
-            [enc setBuffer:m->b_mgate offset:0 atIndex:0];
-            [enc setBuffer:m->b_mup offset:0 atIndex:1];
-            [enc setBuffer:m->b_mgate offset:0 atIndex:2];
-            [enc setBytes:&total_ffn length:sizeof(total_ffn) atIndex:3];
-            [enc dispatchThreads:MTLSizeMake(total_ffn, 1, 1) threadsPerThreadgroup:tg256];
+                uint32_t total_ffn = L * FFN;
+                [enc setComputePipelineState:m->p_swi];
+                [enc setBuffer:m->b_mgate offset:0 atIndex:0];
+                [enc setBuffer:m->b_mup offset:0 atIndex:1];
+                [enc setBuffer:m->b_mgate offset:0 atIndex:2];
+                [enc setBytes:&total_ffn length:sizeof(total_ffn) atIndex:3];
+                [enc dispatchThreads:MTLSizeMake(total_ffn, 1, 1) threadsPerThreadgroup:tg256];
+            }
 
             enc_q4_m(enc, m, m->b_mgate, 0, &DL->mlp_down, m->b_o, 0, L, FFN, H);
 
@@ -1155,7 +1185,7 @@ int32_t fm_dflash_propose(
         enc_dense_m(enc, m, m->b_norm, 0, m->df_sel_hproj, m->df_b_hproj, 0, Lm1, H, FM_SELECTOR_RANK);
         enc_q4_m(enc, m, m->b_norm, 0, &m->lm_head, m->b_logits, 0, Lm1, H, m->vocab_size);
 
-        ArgmaxParams ap = { m->vocab_size };
+        ArgmaxParams ap = { m->vocab_size, 0u };
         [enc setComputePipelineState:m->p_topk];
         [enc setBuffer:m->b_logits offset:0 atIndex:0];
         [enc setBuffer:m->b_top1 offset:0 atIndex:1];

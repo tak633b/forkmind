@@ -425,11 +425,16 @@ impl GlimmerEngine {
                 }
             }
         } else {
-            // Native DFlash-2 + Blood PEND Speculative Decoding Loop!
+            // Native DFlash-2 + Blood PEND Speculative Decoding Loop with Adaptive Block Size!
+            // When max block_size == 16, dynamically switches between M=8 (prose/JA) and M=16 (code):
+            //   - Uses faster M<=8 NAX kernel + 2x smaller draft/lm_head on low-MAT Japanese prose
+            //   - Automatically expands to M=16 as soon as EMA accepted >= 3.5 (code blocks!)
             let mut pending_ctx_rows: u32 = 0; // Prompt ctx already ingested during prefill
+            let mut cur_bs: u32 = if block_size >= 16 { 8 } else { block_size };
+            let mut ema_acc: f32 = 2.5;
             while out_ids.len() < max_new_tokens {
                 let remain = max_new_tokens - out_ids.len();
-                let bs = (block_size as usize).min(remain + 1).min(16) as u32;
+                let bs = (cur_bs as usize).min(remain + 1).min(16) as u32;
                 if bs <= 1 {
                     break;
                 }
@@ -506,6 +511,16 @@ impl GlimmerEngine {
                 let acc = (pend.accepted as usize).min(n_draft_u);
                 total_accepted += acc;
                 pend_rescued += pend.rescued as usize;
+
+                // Update Adaptive Block Size (8 <-> 16) when max block_size >= 16
+                if block_size >= 16 {
+                    ema_acc = 0.65 * ema_acc + 0.35 * (acc as f32);
+                    if cur_bs == 8 && (acc >= 5 || ema_acc >= 3.5) {
+                        cur_bs = 16;
+                    } else if cur_bs == 16 && ema_acc < 2.6 && acc <= 2 {
+                        cur_bs = 8;
+                    }
+                }
 
                 // Commit accepted draft tokens + bonus token
                 let mut step_emitted = Vec::with_capacity(acc + 1);

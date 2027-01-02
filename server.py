@@ -36,6 +36,8 @@ from compat_api import (
 )
 from dashboard import DASHBOARD_HTML
 from chat_ui import CHAT_HTML
+from easy_mem import EasyMemStore
+from harness_zero import HarnessZeroStore
 from web_tools import (
     WEB_TOOL_SYSTEM_PROMPT,
     extract_urls,
@@ -269,6 +271,8 @@ class ForkMindState:
         self.ontology = OntologySQLiteStore(Path(mem_path) / "ontology.sqlite3")
         self.vault = BrainVault(Path(mem_path) / "brain")
         self.skills = SkillStore(Path(mem_path) / "skills")
+        self.easymem = EasyMemStore(Path(mem_path) / "easymem.sqlite3")
+        self.harness_zero = HarnessZeroStore(Path(mem_path) / "harness_zero")
 
         def _on_sleep_consolidate(cards: list[dict]) -> None:
             self.add_knowledge_dir(str(Path(mem_path) / "udr_cards"))
@@ -409,10 +413,16 @@ def make_handler(state: ForkMindState):
             use_web = body.get("use_web", True) is not False
             if include_memory:
                 enriched_messages, _ = enrich_messages_with_memory(
-                    raw_messages, state.ontology, state.vault, state.skills, include_memory=True
+                    raw_messages, state.ontology, state.vault, state.skills, easymem=state.easymem, include_memory=True
                 )
             else:
                 enriched_messages = [dict(m) for m in raw_messages if isinstance(m, dict)]
+
+            raw_last_user_text = ""
+            for m in reversed(raw_messages):
+                if isinstance(m, dict) and m.get("role") == "user":
+                    raw_last_user_text = str(m.get("content") or "").strip()
+                    break
 
             # Step 1: Auto-fetch any URLs directly pasted in the latest user message
             if use_web:
@@ -572,13 +582,38 @@ def make_handler(state: ForkMindState):
 
                 # Final round: strip any stray tool_call tags
                 final_text = strip_tool_calls(round_content) if use_web else round_content
+                final_reasoning = ""
+                final_tools: list[dict] = []
+                was_cancelled = False
                 with chat_jobs_lock:
                     job = chat_jobs.get(job_id)
                     if job and job["status"] == "running":
+                        was_cancelled = bool(job["cancel"])
                         job["content"] = final_text
-                        job["status"] = "cancelled" if job["cancel"] else "done"
+                        job["status"] = "cancelled" if was_cancelled else "done"
                         job["status_label"] = ""
                         job["elapsed_sec"] = round(time.perf_counter() - job["t0"], 2)
+                        final_reasoning = str(job.get("reasoning") or "")
+                        final_tools = list(job.get("tool_events") or [])
+                if not was_cancelled and raw_last_user_text and final_text:
+                    if include_memory:
+                        try:
+                            state.easymem.add_turn("user", raw_last_user_text, session_id=str(body.get("session_id") or "webui"))
+                            state.easymem.add_turn("assistant", final_text, session_id=str(body.get("session_id") or "webui"))
+                        except Exception:
+                            pass
+                    if final_tools or len(final_reasoning) >= 400:
+                        try:
+                            state.harness_zero.record_trajectory(
+                                source_harness="web_tools" if final_tools else "reasoning_chain",
+                                user_prompt=raw_last_user_text,
+                                teacher_response=final_text,
+                                reasoning=final_reasoning,
+                                tool_events=final_tools,
+                                model_id=target_model,
+                            )
+                        except Exception:
+                            pass
                 return
 
             with chat_jobs_lock:
@@ -683,6 +718,8 @@ def make_handler(state: ForkMindState):
                         "memory_stats": state.memory.stats,
                         "gradient_memory": state.gradient_memory_stats(),
                         "ontology": state.ontology.stats(),
+                        "easymem": state.easymem.stats(),
+                        "harness_zero": state.harness_zero.stats(),
                         "active_batch_size": 0,
                         "queue_depth": 0,
                         "prefix_cache_entries": 0,
@@ -713,6 +750,8 @@ def make_handler(state: ForkMindState):
                     "vision_stats": state.vision.stats,
                     "council_stats": state.council.stats,
                     "memory_stats": state.memory.stats,
+                    "easymem": state.easymem.stats(),
+                    "harness_zero": state.harness_zero.stats(),
                     "gradient_memory": state.gradient_memory_stats(),
                     "active_batch_size": state.scheduler.active_batch_size,
                     "queue_depth": state.scheduler.queue_depth,
@@ -775,6 +814,16 @@ def make_handler(state: ForkMindState):
                     "skills": state.skills.list_skills(),
                     "active_index": state.skills.render_active_index(),
                 })
+            elif path == "/v1/memory/easymem/stats":
+                self._send_json(200, state.easymem.stats())
+            elif path == "/v1/memory/easymem/search":
+                q = qs.get("q", [""])[0]
+                top_k = int(qs.get("top_k", ["4"])[0])
+                lines, em_meta = state.easymem.build_memory_lines(q, top_k=top_k)
+                hits = state.easymem.retrieve(q, top_k=top_k)
+                self._send_json(200, {"hits": hits, "lines": [l[1] for l in lines], "meta": em_meta})
+            elif path == "/v1/harness-zero/stats":
+                self._send_json(200, state.harness_zero.stats())
             elif path == "/v1/models":
                 if state.backend is not None:
                     self._send_json(200, {
@@ -1070,6 +1119,40 @@ def make_handler(state: ForkMindState):
                 ))
                 return
 
+            if self.path == "/v1/memory/easymem/add":
+                res = state.easymem.add_turn(
+                    role=str(body.get("role", "user")),
+                    text=str(body.get("text", "")),
+                    session_id=str(body.get("session_id", "default")),
+                    speaker=str(body.get("speaker", "")),
+                    ts_iso=body.get("ts_iso"),
+                    origin=str(body.get("origin", "user")),
+                    is_anchor=body.get("is_anchor"),
+                )
+                self._send_json(200, res)
+                return
+
+            if self.path == "/v1/harness-zero/record":
+                res = state.harness_zero.record_trajectory(
+                    source_harness=str(body.get("source_harness", "manual")),
+                    user_prompt=str(body.get("user_prompt", "")),
+                    teacher_response=str(body.get("teacher_response", "")),
+                    reasoning=str(body.get("reasoning", "")),
+                    tool_events=body.get("tool_events") or [],
+                    model_id=str(body.get("model_id", primary_id)),
+                )
+                self._send_json(200, res)
+                return
+
+            if self.path == "/v1/harness-zero/export":
+                res = state.harness_zero.export_mlx_lora_dataset(
+                    out_dir=body.get("out_dir"),
+                    min_quality=float(body.get("min_quality", 0.65)),
+                    base_model_path=str(body.get("base_model_path") or "<MODEL_DIR>"),
+                )
+                self._send_json(200, res)
+                return
+
             if self.path == "/v1/chat/jobs":
                 if state.backend is None:
                     self._send_json(400, {"error": "background jobs require external backend mode"})
@@ -1122,6 +1205,7 @@ def make_handler(state: ForkMindState):
                     state.ontology,
                     state.vault,
                     state.skills,
+                    easymem=state.easymem,
                     include_memory=True,
                 )
             else:

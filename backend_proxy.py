@@ -256,8 +256,9 @@ def enrich_messages_with_memory(
     vault: Any,
     skills: Any,
     *,
+    easymem: Any = None,
     include_memory: bool = True,
-    max_dynamic_bytes: int = 1536,
+    max_dynamic_bytes: int = 1800,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Enrich chat messages with KV-preserving Fixed / Dynamic Prefix Split.
 
@@ -274,6 +275,7 @@ def enrich_messages_with_memory(
         "facts_injected": 0,
         "vault_hits": 0,
         "as_of": None,
+        "easymem": None,
     }
     if not include_memory:
         return out_messages, meta
@@ -324,6 +326,13 @@ def enrich_messages_with_memory(
     candidate_lines: list[tuple[str, str]] = []
     if as_of:
         candidate_lines.append(("header", f"as_of: {as_of}"))
+
+    # EasyMem: lightweight semantic router + dual-view verbatim/human-anchor retrieval + symbolic verifier
+    if easymem is not None and user_text:
+        em_lines, em_meta = easymem.build_memory_lines(user_text, top_k=4)
+        meta["easymem"] = em_meta
+        for kind, line in em_lines:
+            candidate_lines.append((kind, line))
 
     # Ontology search + 3-hop inferred facts
     if ontology is not None and user_text:

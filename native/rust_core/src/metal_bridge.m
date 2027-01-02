@@ -528,3 +528,256 @@ double fm_metal_run_real_glimmer_layer0(
         return ([cb GPUEndTime] - [cb GPUStartTime]) * 1000.0;
     }
 }
+
+// Benchmark BF16 Q4 NAX kernels:
+//   mode 0 = old forkmind_q4_verify_bf16_nax_m8 (TG double-buffered, 64 threads)
+//   mode 1 = old forkmind_q4_verify_bf16_nax    (TG double-buffered, 64 threads)
+//   mode 2 = new forkmind_q4_verify_bf16_nax_reg_m8  (zero-TG zero-barrier, 128 threads)
+//   mode 3 = new forkmind_q4_verify_bf16_nax_reg_m16 (zero-TG zero-barrier, 128 threads)
+//   mode 4 = new forkmind_q4_prefill_bf16_nax_reg    (zero-TG 32x128 prefill, 128 threads)
+double fm_metal_bench_nax_bf16(
+    FmMetalCtx *ctx,
+    uint32_t mode,
+    uint32_t M,
+    uint32_t K,
+    uint32_t N,
+    uint32_t iters,
+    float *out_max_diff
+) {
+    if (!ctx || iters == 0) return -1.0;
+    @autoreleasepool {
+        id<MTLDevice> dev = (__bridge id<MTLDevice>)ctx->device;
+        id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)ctx->queue;
+        id<MTLLibrary> lib = (__bridge id<MTLLibrary>)ctx->library;
+
+        NSString *ref_name = (M <= 8) ? @"forkmind_q4_verify_bf16_nax_m8" : @"forkmind_q4_verify_bf16_nax";
+        NSString *tgt_name = ref_name;
+        MTLSize tg = MTLSizeMake(64, 1, 1);
+        MTLSize grid = MTLSizeMake((N + 31) / 32, 1, 1);
+
+        if (mode == 0) {
+            tgt_name = @"forkmind_q4_verify_bf16_nax_m8";
+        } else if (mode == 1) {
+            tgt_name = @"forkmind_q4_verify_bf16_nax";
+        } else if (mode == 2) {
+            tgt_name = @"forkmind_q4_verify_bf16_nax_reg_m8";
+            tg = MTLSizeMake(256, 1, 1);
+            grid = MTLSizeMake((N + 31) / 32, 1, 1);
+        } else if (mode == 3) {
+            tgt_name = @"forkmind_q4_verify_bf16_nax_reg_m16";
+            tg = MTLSizeMake(256, 1, 1);
+            grid = MTLSizeMake((N + 31) / 32, 1, 1);
+        } else if (mode == 4) {
+            tgt_name = @"forkmind_q4_prefill_bf16_nax_reg";
+            tg = MTLSizeMake(128, 1, 1);
+            grid = MTLSizeMake((N + 127) / 128, (M + 31) / 32, 1);
+        } else if (mode == 5) {
+            tgt_name = @"forkmind_q4_prefill_int8_nax";
+            tg = MTLSizeMake(128, 1, 1);
+            grid = MTLSizeMake((N + 127) / 128, (M + 31) / 32, 1);
+        }
+
+        id<MTLComputePipelineState> p_ref = load_pso(dev, lib, ref_name);
+        id<MTLComputePipelineState> p_tgt = load_pso(dev, lib, tgt_name);
+        id<MTLComputePipelineState> p_qact = (mode == 5) ? load_pso(dev, lib, @"forkmind_quantize_act_int8_g64") : nil;
+        if (!p_ref || !p_tgt || (mode == 5 && !p_qact)) return -1.0;
+
+        uint32_t m_alloc = ((M + 31) / 32) * 32;
+        if (m_alloc < 16) m_alloc = 16;
+        size_t x_bytes = (size_t)m_alloc * K * 2;
+        size_t w_bytes = (size_t)N * (K / 8) * 4;
+        size_t s_bytes = (size_t)N * (K / 64) * 2;
+        size_t y_bytes = (size_t)m_alloc * N * 2;
+
+        id<MTLBuffer> bx = [dev newBufferWithLength:x_bytes options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bx_i8 = (mode == 5) ? [dev newBufferWithLength:(size_t)m_alloc * K options:MTLResourceStorageModePrivate] : nil;
+        id<MTLBuffer> bx_meta = (mode == 5) ? [dev newBufferWithLength:(size_t)m_alloc * (K / 64) * 8 options:MTLResourceStorageModePrivate] : nil;
+        id<MTLBuffer> bw_s = [dev newBufferWithLength:w_bytes options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bs_s = [dev newBufferWithLength:s_bytes options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bb_s = [dev newBufferWithLength:s_bytes options:MTLResourceStorageModeShared];
+        id<MTLBuffer> by = [dev newBufferWithLength:y_bytes options:MTLResourceStorageModeShared];
+        id<MTLBuffer> by_ref = [dev newBufferWithLength:y_bytes options:MTLResourceStorageModeShared];
+
+        // Deterministic BF16 inputs
+        uint16_t *xp = (uint16_t *)[bx contents];
+        memset(xp, 0, x_bytes);
+        for (size_t i = 0; i < (size_t)M * K; ++i) {
+            float v = (((int)(i * 1315423911u) & 0xFF) - 128) * 0.002f;
+            uint32_t bits; memcpy(&bits, &v, 4);
+            xp[i] = (uint16_t)(bits >> 16);
+        }
+        uint32_t *wp = (uint32_t *)[bw_s contents];
+        for (size_t i = 0; i < (size_t)N * (K / 8); ++i) wp[i] = 0x12345678u ^ (uint32_t)(i * 2654435761u);
+        uint16_t *sp = (uint16_t *)[bs_s contents];
+        uint16_t *bp = (uint16_t *)[bb_s contents];
+        for (size_t i = 0; i < (size_t)N * (K / 64); ++i) {
+            float sv = 0.015625f, bv = -0.0625f;
+            uint32_t sb, bbv; memcpy(&sb, &sv, 4); memcpy(&bbv, &bv, 4);
+            sp[i] = (uint16_t)(sb >> 16);
+            bp[i] = (uint16_t)(bbv >> 16);
+        }
+
+        // Upload weights to Private storage (same as production glimmer_engine.m)
+        id<MTLBuffer> bw = [dev newBufferWithLength:w_bytes options:MTLResourceStorageModePrivate];
+        id<MTLBuffer> bs = [dev newBufferWithLength:s_bytes options:MTLResourceStorageModePrivate];
+        id<MTLBuffer> bb = [dev newBufferWithLength:s_bytes options:MTLResourceStorageModePrivate];
+        {
+            id<MTLCommandBuffer> cb = [queue commandBuffer];
+            id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+            [blit copyFromBuffer:bw_s sourceOffset:0 toBuffer:bw destinationOffset:0 size:w_bytes];
+            [blit copyFromBuffer:bs_s sourceOffset:0 toBuffer:bs destinationOffset:0 size:s_bytes];
+            [blit copyFromBuffer:bb_s sourceOffset:0 toBuffer:bb destinationOffset:0 size:s_bytes];
+            [blit endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+        }
+
+        QmmParams qp = { M, K, N, 64 };
+        typedef struct { uint32_t M; uint32_t K; } QuantActParams;
+        QuantActParams qap = { M, K };
+
+        // Exactness check (when M <= 16)
+        if (out_max_diff != NULL) {
+            if (M <= 16) {
+                id<MTLCommandBuffer> cb = [queue commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                [enc setComputePipelineState:p_ref];
+                [enc setBuffer:bx offset:0 atIndex:0];
+                [enc setBuffer:bw offset:0 atIndex:1];
+                [enc setBuffer:bs offset:0 atIndex:2];
+                [enc setBuffer:bb offset:0 atIndex:3];
+                [enc setBuffer:by_ref offset:0 atIndex:4];
+                [enc setBytes:&qp length:sizeof(qp) atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake((N + 31) / 32, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+
+                if (mode == 5) {
+                    [enc setComputePipelineState:p_qact];
+                    [enc setBuffer:bx offset:0 atIndex:0];
+                    [enc setBuffer:bx_i8 offset:0 atIndex:1];
+                    [enc setBuffer:bx_meta offset:0 atIndex:2];
+                    [enc setBytes:&qap length:sizeof(qap) atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake(K / 64, M, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+
+                    [enc setComputePipelineState:p_tgt];
+                    [enc setBuffer:bx_i8 offset:0 atIndex:0];
+                    [enc setBuffer:bx_meta offset:0 atIndex:1];
+                    [enc setBuffer:bw offset:0 atIndex:2];
+                    [enc setBuffer:bs offset:0 atIndex:3];
+                    [enc setBuffer:bb offset:0 atIndex:4];
+                    [enc setBuffer:by offset:0 atIndex:5];
+                    [enc setBytes:&qp length:sizeof(qp) atIndex:6];
+                    [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+                } else {
+                    [enc setComputePipelineState:p_tgt];
+                    [enc setBuffer:by offset:0 atIndex:4];
+                    [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+                }
+                [enc endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+
+                const uint16_t *r0 = (const uint16_t *)[by_ref contents];
+                const uint16_t *r1 = (const uint16_t *)[by contents];
+                float max_d = 0.0f;
+                for (size_t i = 0; i < (size_t)M * N; ++i) {
+                    float d = fabsf(bf16_to_f32(r0[i]) - bf16_to_f32(r1[i]));
+                    if (d > max_d) max_d = d;
+                }
+                if (max_d > 0.05f) {
+                    // Compute exact CPU reference for y[0, 0]
+                    const uint16_t *x0 = (const uint16_t *)[bx contents];
+                    const uint32_t *w0 = (const uint32_t *)[bw_s contents];
+                    const uint16_t *s0 = (const uint16_t *)[bs_s contents];
+                    const uint16_t *b0 = (const uint16_t *)[bb_s contents];
+                    double cpu0 = 0.0;
+                    for (uint32_t k = 0; k < K; ++k) {
+                        uint32_t qv = (w0[k >> 3] >> ((k & 7) * 4)) & 0xFu;
+                        double wv = (double)qv * (double)bf16_to_f32(s0[k >> 6]) + (double)bf16_to_f32(b0[k >> 6]);
+                        cpu0 += (double)bf16_to_f32(x0[k]) * wv;
+                    }
+                    fprintf(stderr, "  [diff dbg mode=%u M=%u] cpu0=%.3f ref=[%.3f,%.3f,%.3f,%.3f] tgt=[%.3f,%.3f,%.3f,%.3f]\n",
+                            mode, M, cpu0,
+                            bf16_to_f32(r0[0]), bf16_to_f32(r0[1]), bf16_to_f32(r0[2]), bf16_to_f32(r0[3]),
+                            bf16_to_f32(r1[0]), bf16_to_f32(r1[1]), bf16_to_f32(r1[2]), bf16_to_f32(r1[3]));
+                }
+                *out_max_diff = max_d;
+            } else {
+                *out_max_diff = -1.0f;
+            }
+        }
+
+        // Warmup 5 iters
+        {
+            id<MTLCommandBuffer> cb = [queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            for (uint32_t i = 0; i < 5; ++i) {
+                if (mode == 5) {
+                    [enc setComputePipelineState:p_qact];
+                    [enc setBuffer:bx offset:0 atIndex:0];
+                    [enc setBuffer:bx_i8 offset:0 atIndex:1];
+                    [enc setBuffer:bx_meta offset:0 atIndex:2];
+                    [enc setBytes:&qap length:sizeof(qap) atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake(K / 64, M, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                    [enc setComputePipelineState:p_tgt];
+                    [enc setBuffer:bx_i8 offset:0 atIndex:0];
+                    [enc setBuffer:bx_meta offset:0 atIndex:1];
+                    [enc setBuffer:bw offset:0 atIndex:2];
+                    [enc setBuffer:bs offset:0 atIndex:3];
+                    [enc setBuffer:bb offset:0 atIndex:4];
+                    [enc setBuffer:by offset:0 atIndex:5];
+                    [enc setBytes:&qp length:sizeof(qp) atIndex:6];
+                    [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+                } else {
+                    [enc setComputePipelineState:p_tgt];
+                    [enc setBuffer:bx offset:0 atIndex:0];
+                    [enc setBuffer:bw offset:0 atIndex:1];
+                    [enc setBuffer:bs offset:0 atIndex:2];
+                    [enc setBuffer:bb offset:0 atIndex:3];
+                    [enc setBuffer:by offset:0 atIndex:4];
+                    [enc setBytes:&qp length:sizeof(qp) atIndex:5];
+                    [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+                }
+            }
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+        }
+
+        // Timed run
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        for (uint32_t i = 0; i < iters; ++i) {
+            if (mode == 5) {
+                [enc setComputePipelineState:p_qact];
+                [enc setBuffer:bx offset:0 atIndex:0];
+                [enc setBuffer:bx_i8 offset:0 atIndex:1];
+                [enc setBuffer:bx_meta offset:0 atIndex:2];
+                [enc setBytes:&qap length:sizeof(qap) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(K / 64, M, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                [enc setComputePipelineState:p_tgt];
+                [enc setBuffer:bx_i8 offset:0 atIndex:0];
+                [enc setBuffer:bx_meta offset:0 atIndex:1];
+                [enc setBuffer:bw offset:0 atIndex:2];
+                [enc setBuffer:bs offset:0 atIndex:3];
+                [enc setBuffer:bb offset:0 atIndex:4];
+                [enc setBuffer:by offset:0 atIndex:5];
+                [enc setBytes:&qp length:sizeof(qp) atIndex:6];
+                [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+            } else {
+                [enc setComputePipelineState:p_tgt];
+                [enc setBuffer:bx offset:0 atIndex:0];
+                [enc setBuffer:bw offset:0 atIndex:1];
+                [enc setBuffer:bs offset:0 atIndex:2];
+                [enc setBuffer:bb offset:0 atIndex:3];
+                [enc setBuffer:by offset:0 atIndex:4];
+                [enc setBytes:&qp length:sizeof(qp) atIndex:5];
+                [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+            }
+        }
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+
+        return (([cb GPUEndTime] - [cb GPUStartTime]) * 1000.0) / (double)iters;
+    }
+}

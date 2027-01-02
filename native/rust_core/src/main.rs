@@ -39,6 +39,15 @@ unsafe extern "C" {
         hidden_size: u32,
         ffn_size: u32,
     ) -> f64;
+    fn fm_metal_bench_nax_bf16(
+        ctx: *mut FmMetalCtx,
+        mode: u32,
+        m: u32,
+        k: u32,
+        n: u32,
+        iters: u32,
+        out_max_diff: *mut f32,
+    ) -> f64;
     fn fm_metal_run_real_glimmer_layer0(
         ctx: *mut FmMetalCtx,
         mmap_base: *const std::ffi::c_void,
@@ -88,6 +97,47 @@ fn main() {
     }
 
     let args: Vec<String> = std::env::args().collect();
+    if args.len() >= 2 && args[1] == "--bench-nax" {
+        let metallib = resolve_metallib();
+        let c_lib = CString::new(metallib.to_str().unwrap()).unwrap();
+        let ctx = unsafe { fm_metal_init(c_lib.as_ptr()) };
+        assert!(!ctx.is_null(), "fm_metal_init failed");
+        let dev = unsafe { CStr::from_ptr(fm_metal_device_name(ctx)).to_string_lossy() };
+        println!("=== ForkMind NAX BF16 Q4 Kernel Benchmark ({}) ===", dev);
+        let shapes: &[(&str, u32, u32)] = &[
+            ("Glimmer Fused Gate+Up (6656->39936)", 6656, 39936),
+            ("Glimmer MLP Down      (19968->6656)", 19968, 6656),
+            ("Glimmer Fused QKVG    (6656->8704) ", 6656, 8704),
+        ];
+        for &(label, k, n) in shapes {
+            println!("\n--- {} ---", label);
+            let w_bytes = (n as f64) * (k as f64) * 0.5 + (n as f64) * ((k / 64) as f64) * 4.0;
+            let cases: &[(&str, u32, u32, u32)] = &[
+                ("old_nax_m8   M=8  ", 0, 8, 20),
+                ("new_reg_m8   M=8  ", 2, 8, 20),
+                ("old_nax_m16  M=16 ", 1, 16, 20),
+                ("new_reg_m16  M=16 ", 3, 16, 20),
+                ("new_prefill  M=16 ", 4, 16, 20),
+                ("new_prefill  M=128", 4, 128, 10),
+                ("new_prefill  M=256", 4, 256, 10),
+                ("int8_prefill M=16 ", 5, 16, 20),
+                ("int8_prefill M=128", 5, 128, 10),
+                ("int8_prefill M=256", 5, 256, 10),
+            ];
+            for &(cname, mode, m, iters) in cases {
+                let mut diff = 0.0f32;
+                let ms = unsafe { fm_metal_bench_nax_bf16(ctx, mode, m, k, n, iters, &mut diff) };
+                let bw = (w_bytes / 1e9) / (ms / 1000.0);
+                let tflops = (2.0 * (m as f64) * (k as f64) * (n as f64) / 1e12) / (ms / 1000.0);
+                println!("  {}: {:7.3} ms | {:6.1} GB/s | {:5.2} TFLOPS | max_diff={:.5}", cname, ms, bw, tflops, diff);
+            }
+        }
+        unsafe {
+            fm_metal_free(ctx);
+            blood_ffi::blood_thread_leave();
+        }
+        return;
+    }
     if args.len() >= 4 && args[1] == "serve" {
         let model_dir = Path::new(&args[2]);
         let port: u16 = args[3].parse().unwrap_or(18990);

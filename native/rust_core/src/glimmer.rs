@@ -267,6 +267,40 @@ impl Drop for GlimmerEngine {
     }
 }
 
+/// Splash-inspired N-gram Lookup Speculation (`LookupIndex`):
+/// Searches `history` backwards for the latest match of the trailing 4-gram or 3-gram
+/// and proposes up to `max_draft` continuation tokens, allowing us to skip the 5-layer
+/// DFlash-2 draft GPU pass completely on repeated code/JSON/template spans!
+fn ngram_lookup_draft(history: &[i32], max_draft: usize) -> Option<Vec<i32>> {
+    let len = history.len();
+    if len < 8 || max_draft < 2 {
+        return None;
+    }
+    let search_window = len.min(4096);
+    let win_start = len - search_window;
+    for &n in &[4usize, 3usize] {
+        if len <= n + 2 {
+            continue;
+        }
+        let needle = &history[len - n..len];
+        // Scan backwards from most recent valid match position so latest edit/context wins
+        let mut i = len - n - 1;
+        loop {
+            if &history[i..i + n] == needle {
+                let avail = (len - (i + n)).min(max_draft);
+                if avail >= 2 {
+                    return Some(history[i + n..i + n + avail].to_vec());
+                }
+            }
+            if i <= win_start {
+                break;
+            }
+            i -= 1;
+        }
+    }
+    None
+}
+
 impl GlimmerEngine {
     pub fn load(metallib_path: &Path, model_dir: &Path, draft_dir: Option<&Path>, context: u32) -> Self {
         let t_load = Instant::now();
@@ -427,10 +461,10 @@ impl GlimmerEngine {
         let mut first_tok: i32 = -1;
         let capture = if self.has_dflash { 1u32 } else { 0u32 };
 
-        // Batched prefill in chunks of 16!
+        // Batched prefill in large chunks of 128 (uses M5 NAX 32x128 prefill tile!)
         let mut idx = 0usize;
         while idx < prompt_ids.len() && !stop.load(Ordering::Relaxed) {
-            let chunk_end = (idx + 16).min(prompt_ids.len());
+            let chunk_end = (idx + 128).min(prompt_ids.len());
             let chunk = &prompt_ids[idx..chunk_end];
             let is_last = chunk_end == prompt_ids.len();
             let compute_logits = if is_last { 2u32 } else { 0u32 }; // 2 = logits for last row only
@@ -531,13 +565,15 @@ impl GlimmerEngine {
                 }
             }
         } else {
-            // Native DFlash-2 + Blood PEND Speculative Decoding Loop with Adaptive Block Size!
-            // When max block_size == 16, dynamically switches between M=8 (prose/JA) and M=16 (code):
-            //   - Uses faster M<=8 NAX kernel + 2x smaller draft/lm_head on low-MAT Japanese prose
-            //   - Automatically expands to M=16 as soon as EMA accepted >= 3.5 (code blocks!)
+            // Native DFlash-2 + N-gram Lookup + Blood PEND Speculative Decoding Loop!
             let mut pending_ctx_rows: u32 = 0; // Prompt ctx already ingested during prefill
             let mut cur_bs: u32 = if block_size >= 16 { 8 } else { block_size };
             let mut ema_acc: f32 = 2.5;
+            let mut history: Vec<i32> = Vec::with_capacity(prompt_ids.len() + max_new_tokens);
+            for &id in prompt_ids {
+                history.push(id as i32);
+            }
+            history.push(first_tok);
             while out_ids.len() < max_new_tokens && !stop.load(Ordering::Relaxed) {
                 let remain = max_new_tokens - out_ids.len();
                 let bs = (cur_bs as usize).min(remain + 1).min(16) as u32;
@@ -546,25 +582,41 @@ impl GlimmerEngine {
                 }
                 let anchor = *out_ids.last().unwrap() as u32;
                 let mut draft_ids = [0i32; 16];
-                let mut d_ms = 0.0f64;
-                let n_draft = unsafe {
-                    fm_dflash_propose(
-                        self.handle,
-                        anchor,
-                        DFLASH_MASK_ID,
-                        bs,
-                        pending_ctx_rows,
-                        draft_ids.as_mut_ptr(),
-                        &mut d_ms,
-                    )
-                };
-                draft_gpu_ms += d_ms;
-                if n_draft <= 0 {
-                    break;
-                }
-                let n_draft_u = n_draft as usize;
+                let n_draft_u: usize;
+                let mut pre_ingest_mode: u32 = 0;
 
-                // Build verify block: [anchor, draft_0, ..., draft_{n_draft-1}] (M = bs)
+                // Try zero-cost N-gram Lookup Speculation first (skips 5-layer DFlash GPU pass!)
+                if let Some(ng) = ngram_lookup_draft(&history, (bs - 1) as usize) {
+                    n_draft_u = ng.len();
+                    for (i, &tok) in ng.iter().enumerate() {
+                        draft_ids[i] = tok;
+                    }
+                    // Pre-ingest any pending target hidden states inside the target verify CB!
+                    if pending_ctx_rows > 0 {
+                        pre_ingest_mode = pending_ctx_rows + 2;
+                    }
+                } else {
+                    let mut d_ms = 0.0f64;
+                    let n_draft = unsafe {
+                        fm_dflash_propose(
+                            self.handle,
+                            anchor,
+                            DFLASH_MASK_ID,
+                            bs,
+                            pending_ctx_rows,
+                            draft_ids.as_mut_ptr(),
+                            &mut d_ms,
+                        )
+                    };
+                    draft_gpu_ms += d_ms;
+                    if n_draft <= 0 {
+                        break;
+                    }
+                    n_draft_u = n_draft as usize;
+                }
+                let verify_m = (n_draft_u + 1) as u32;
+
+                // Build verify block: [anchor, draft_0, ..., draft_{n_draft-1}] (M = verify_m)
                 let mut verify_in = [0u32; 16];
                 verify_in[0] = anchor;
                 for i in 0..n_draft_u {
@@ -578,11 +630,11 @@ impl GlimmerEngine {
                     fm_glimmer_forward_batch(
                         self.handle,
                         verify_in.as_ptr(),
-                        bs,
+                        verify_m,
                         pos,
-                        1, // compute logits for all bs rows
+                        1, // compute logits for all verify_m rows
                         1, // capture 5-layer hidden states into b_tap
-                        0, // do NOT ingest yet (wait until we know how many are accepted!)
+                        pre_ingest_mode, // 0 or (pending_ctx_rows + 2) for zero-sync pre-ingest
                         top1.as_mut_ptr(),
                         r_vals.as_mut_ptr(),
                         c_vals.as_mut_ptr(),
@@ -653,6 +705,7 @@ impl GlimmerEngine {
                     step_emitted.truncate(allowed);
                 }
                 out_ids.extend_from_slice(&step_emitted);
+                history.extend_from_slice(&step_emitted);
                 on_tokens(&step_emitted);
 
                 // Advance target KV position by (acc + 1) — zero-copy rollback of rejected tail!
@@ -739,5 +792,13 @@ mod tests {
         for bad in ["0", "255", "1048577", "-1", "24k", "99999999999"] {
             assert!(parse_context(Some(bad)).unwrap_err().contains("FORKMIND_CONTEXT"), "{}", bad);
         }
+    }
+
+    #[test]
+    fn test_ngram_lookup_draft() {
+        let h = vec![10, 20, 30, 40, 50, 60, 70, 80, 99, 10, 20, 30, 40];
+        let d = ngram_lookup_draft(&h, 7).expect("should match 4-gram");
+        assert_eq!(d, vec![50, 60, 70, 80, 99, 10, 20]);
+        assert!(ngram_lookup_draft(&[1, 2, 3, 4, 5], 7).is_none());
     }
 }

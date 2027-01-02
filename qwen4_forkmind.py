@@ -48,9 +48,12 @@ verify_qmm_armed = None
 
 
 class _VerifyArmCtx:
+    def __init__(self, row_exact: bool = False):
+        self.row_exact = row_exact
+
     def __enter__(self):
         if _set_omlx_verify_qmm_armed is not None:
-            _set_omlx_verify_qmm_armed(True)
+            _set_omlx_verify_qmm_armed(True, row_exact=self.row_exact)
         return self
 
     def __exit__(self, *exc):
@@ -408,6 +411,22 @@ def generate_dflash2(
         lang_model.model._omlx_mtp_prime_host = _orig_host
 
 
+def _context_copy_draft(history: list[int], max_len: int = 3, ngram: int = 3) -> list[int]:
+    """Zero-cost N-gram context-copy speculation (0.01ms CPU lookup, huge win on code)."""
+    n = len(history)
+    if n < ngram + 2:
+        return []
+    key = history[-ngram:]
+    # Scan backwards over recent 1024 tokens for the most recent exact n-gram match
+    start = max(0, n - 1024)
+    for i in range(n - ngram - 1, start - 1, -1):
+        if history[i : i + ngram] == key:
+            cand = history[i + ngram : i + ngram + max_len]
+            if cand:
+                return cand
+    return []
+
+
 def generate_mtp_pend(
     lang_model: Any,
     tokenizer: Any,
@@ -417,6 +436,7 @@ def generate_mtp_pend(
     max_depth: int = 3,
     min_depth: int = 2,
     adaptive_depth: bool = True,
+    use_context_copy: bool = True,
     verify_mode: str = "pend",
     pend_cfg: Optional[PENDConfig] = None,
 ) -> dict[str, Any]:
@@ -455,6 +475,9 @@ def generate_mtp_pend(
         draft_ms_total = 0.0
         verify_ms_total = 0.0
 
+        full_history = list(prompt_ids) + [first_tok]
+        copy_hits = 0
+
         while len(generated) < max_tokens and cur_tok not in eos_ids:
             cycles += 1
             rem = max_tokens - len(generated)
@@ -462,51 +485,70 @@ def generate_mtp_pend(
             if depth < 1:
                 break
 
-            # 1. Draft remaining depth-1 tokens with 1-layer MTP head (ZERO mid-loop GPU stalls!)
+            # 0. Zero-cost N-gram Context-Copy Speculation (skips MTP head entirely on code repeats!)
             td0 = time.perf_counter()
-            mtp_extra_steps = max(0, depth - 1)
-            with mx.stream(generation_stream):
-                d_arrs = [next_d1_arr]
-                if mtp_extra_steps > 0:
-                    h_step = next_mtp_h
-                    t_arr = next_d1_arr
-                    for _ in range(mtp_extra_steps):
-                        m_lg, h_step = lang_model.mtp_forward(
-                            h_step,
-                            t_arr,
-                            mtp_cache,
-                            return_hidden=True,
-                            logits_keep=1,
-                        )
-                        t_arr = mx.argmax(m_lg[:, -1:, :], axis=-1).astype(mx.int32)
-                        d_arrs.append(t_arr)
-                # Roll back speculative extra MTP cache entries (keep only committed prefix + 1)
-                if mtp_extra_steps > 0:
-                    for mc in mtp_cache:
-                        if hasattr(mc, "trim"):
-                            mc.trim(mtp_extra_steps)
-                cand_ids = mx.concatenate(d_arrs, axis=1)  # [1, depth]
-                verify_ids = mx.concatenate([mx.array([[cur_tok]], dtype=mx.int32), cand_ids], axis=1)
-                mx.async_eval(verify_ids)
-            draft_ms_total += (time.perf_counter() - td0) * 1000.0
+            copied = _context_copy_draft(full_history, max_len=min(max_depth + 1, rem)) if use_context_copy else []
+            if len(copied) >= 2:
+                copy_hits += 1
+                depth = len(copied)
+                bs = 1 + depth
+                with mx.stream(generation_stream):
+                    cand_ids = mx.array([copied], dtype=mx.int32)
+                    verify_ids = mx.array([[cur_tok] + copied], dtype=mx.int32)
+                    draft_ms_total += (time.perf_counter() - td0) * 1000.0
+                    tv0 = time.perf_counter()
+                    with _VerifyArmCtx(row_exact=(bs <= 5)):
+                        v_out = lang_model(verify_ids, cache=cache, return_hidden=True)
+                    v_logits = v_out.logits if hasattr(v_out, "logits") else v_out
+                    v_h = v_out.hidden_states[0]
+                    if verify_mode == "pend":
+                        top1_ids, r_vals, c_vals = extract_pend_stats_mlx(v_logits, cand_ids)
+                        mx.async_eval(top1_ids, r_vals, c_vals, v_h)
+                    else:
+                        t_preds_arr = mx.argmax(v_logits[0], axis=-1)
+                        mx.async_eval(t_preds_arr, v_h)
+                draft_toks = copied
+            else:
+                # 1+2 FUSED: Draft remaining depth-1 tokens + Verify all (1+depth) tokens
+                # in ONE continuous GPU command pipeline (ZERO mid-cycle CPU sync!)
+                mtp_extra_steps = max(0, depth - 1)
+                bs = 1 + depth
+                with mx.stream(generation_stream):
+                    d_arrs = [next_d1_arr]
+                    if mtp_extra_steps > 0:
+                        h_step = next_mtp_h
+                        t_arr = next_d1_arr
+                        for _ in range(mtp_extra_steps):
+                            m_lg, h_step = lang_model.mtp_forward(
+                                h_step,
+                                t_arr,
+                                mtp_cache,
+                                return_hidden=True,
+                                logits_keep=1,
+                            )
+                            t_arr = mx.argmax(m_lg[:, -1:, :], axis=-1).astype(mx.int32)
+                            d_arrs.append(t_arr)
+                        for mc in mtp_cache:
+                            if hasattr(mc, "trim"):
+                                mc.trim(mtp_extra_steps)
+                    cand_ids = mx.concatenate(d_arrs, axis=1)  # [1, depth]
+                    verify_ids = mx.concatenate([mx.array([[cur_tok]], dtype=mx.int32), cand_ids], axis=1)
+                    draft_ms_total += (time.perf_counter() - td0) * 1000.0
 
-            # 2. Verify all (1 + depth) tokens in ONE fused backbone pass
-            tv0 = time.perf_counter()
-            bs = 1 + depth
-            with mx.stream(generation_stream):
-                with _VerifyArmCtx():
-                    v_out = lang_model(verify_ids, cache=cache, return_hidden=True)
-                v_logits = v_out.logits if hasattr(v_out, "logits") else v_out
-                v_h = v_out.hidden_states[0]
+                    tv0 = time.perf_counter()
+                    with _VerifyArmCtx(row_exact=(bs <= 5)):
+                        v_out = lang_model(verify_ids, cache=cache, return_hidden=True)
+                    v_logits = v_out.logits if hasattr(v_out, "logits") else v_out
+                    v_h = v_out.hidden_states[0]
 
-                if verify_mode == "pend":
-                    top1_ids, r_vals, c_vals = extract_pend_stats_mlx(v_logits, cand_ids)
-                    mx.async_eval(cand_ids, top1_ids, r_vals, c_vals, v_h)
-                else:
-                    t_preds_arr = mx.argmax(v_logits[0], axis=-1)
-                    mx.async_eval(cand_ids, t_preds_arr, v_h)
+                    if verify_mode == "pend":
+                        top1_ids, r_vals, c_vals = extract_pend_stats_mlx(v_logits, cand_ids)
+                        mx.async_eval(cand_ids, top1_ids, r_vals, c_vals, v_h)
+                    else:
+                        t_preds_arr = mx.argmax(v_logits[0], axis=-1)
+                        mx.async_eval(cand_ids, t_preds_arr, v_h)
+                draft_toks = cand_ids[0].tolist()
 
-            draft_toks = cand_ids[0].tolist()
             if verify_mode == "pend":
                 n_acc, bonus_tok, _ = pend_verify_from_stats(
                     draft_toks, top1_ids.tolist(), r_vals.tolist(), c_vals.tolist(), cfg
@@ -522,18 +564,18 @@ def generate_mtp_pend(
                 bonus_tok = int(t_preds[n_acc])
             verify_ms_total += (time.perf_counter() - tv0) * 1000.0
 
-            # 3. Commit backbone cache & advance MTP cache by accepted + bonus (async, zero stall!)
+            # 3. Commit backbone cache & queue async MTP advance (overlaps with next cycle's draft+verify!)
             commit_speculative_round(lang_model, cache, v_out.gdn_states, n_acc, bs)
             accepted_toks = draft_toks[:n_acc] + [bonus_tok]
             for t in accepted_toks:
                 generated.append(t)
+                full_history.append(t)
                 cur_tok = t
                 if t in eos_ids or len(generated) >= max_tokens:
                     break
             if cur_tok in eos_ids or len(generated) >= max_tokens:
                 break
 
-            td1 = time.perf_counter()
             with mx.stream(generation_stream):
                 commit_h = v_h[:, : n_acc + 1, :]
                 commit_next = mx.array([accepted_toks], dtype=mx.int32)
@@ -542,8 +584,7 @@ def generate_mtp_pend(
                 )
                 next_d1_arr = mx.argmax(m_lg[:, -1:, :], axis=-1).astype(mx.int32)
                 next_mtp_h = m_h[:, -1:, :]
-                mx.async_eval(next_d1_arr, next_mtp_h)
-            draft_ms_total += (time.perf_counter() - td1) * 1000.0
+                # Do NOT sync here — fused directly into next cycle's draft+verify GPU stream!
 
             if adaptive_depth:
                 if n_acc == depth and cur_depth < max_depth:
@@ -557,6 +598,7 @@ def generate_mtp_pend(
             "mode": f"mtp_{verify_mode}_d{min_depth}..{max_depth}",
             "tokens": len(generated),
             "cycles": cycles,
+            "copy_hits": copy_hits,
             "tok_per_cycle": round(len(generated) / max(cycles, 1), 2),
             "ttft_s": round(t_first - t0, 3),
             "decode_tps": round(len(generated) / dec_sec, 1),

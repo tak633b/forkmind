@@ -38,6 +38,7 @@ from dashboard import DASHBOARD_HTML
 from chat_ui import CHAT_HTML
 from easy_mem import EasyMemStore
 from harness_zero import HarnessZeroStore
+from ja_guard import Qwen4JapaneseGuard, is_qwen4_model
 from web_tools import (
     WEB_TOOL_SYSTEM_PROMPT,
     extract_urls,
@@ -167,6 +168,7 @@ class ForkMindState:
         backend_url: Optional[str] = None,
         backend_model: Optional[str] = None,
         backend_api_key: str = "",
+        ja_guard_model: Optional[str] = None,
     ):
         self.docs = load_knowledge_dir(knowledge_dir)
         self.embedder = ForkMindEmbedder(model_path=embed_model)
@@ -273,6 +275,11 @@ class ForkMindState:
         self.skills = SkillStore(Path(mem_path) / "skills")
         self.easymem = EasyMemStore(Path(mem_path) / "easymem.sqlite3")
         self.harness_zero = HarnessZeroStore(Path(mem_path) / "harness_zero")
+        self.ja_guard = Qwen4JapaneseGuard(
+            decision_model_path=ja_guard_model,
+            decision_api_url=backend_url,
+            decision_api_key=backend_api_key,
+        )
 
         def _on_sleep_consolidate(cards: list[dict]) -> None:
             self.add_knowledge_dir(str(Path(mem_path) / "udr_cards"))
@@ -580,8 +587,34 @@ def make_handler(state: ForkMindState):
                     })
                     continue
 
-                # Final round: strip any stray tool_call tags
+                # Final round: strip any stray tool_call tags + Qwen4-only JA purity guard
                 final_text = strip_tool_calls(round_content) if use_web else round_content
+                if final_text and is_qwen4_model(target_model) and body.get("ja_guard", True) is not False:
+                    def _regen_qwen4(fix_instr: str) -> str:
+                        regen_msgs = list(enriched_messages) + [
+                            {"role": "assistant", "content": final_text},
+                            {"role": "user", "content": fix_instr},
+                        ]
+                        regen_payload = dict(forward_payload)
+                        regen_payload["messages"] = regen_msgs
+                        regen_payload["stream"] = False
+                        regen_payload["temperature"] = 0.2
+                        r_obj = state.backend.chat_completions(regen_payload)
+                        return str(((r_obj.get("choices") or [{}])[0].get("message") or {}).get("content") or "")
+
+                    guarded_text, g_meta = state.ja_guard.guard_and_regenerate(
+                        model_id=target_model,
+                        user_prompt=raw_last_user_text,
+                        initial_text=final_text,
+                        regenerate_fn=_regen_qwen4,
+                    )
+                    if g_meta.get("retries", 0) > 0:
+                        final_text = guarded_text
+                        _add_tool_event(
+                            "ja_guard",
+                            target_model,
+                            f"日本語チェック再生成 ({g_meta['retries']}回 / {g_meta['verdict']})",
+                        )
                 final_reasoning = ""
                 final_tools: list[dict] = []
                 was_cancelled = False
@@ -720,6 +753,7 @@ def make_handler(state: ForkMindState):
                         "ontology": state.ontology.stats(),
                         "easymem": state.easymem.stats(),
                         "harness_zero": state.harness_zero.stats(),
+                        "ja_guard": state.ja_guard.stats,
                         "active_batch_size": 0,
                         "queue_depth": 0,
                         "prefix_cache_entries": 0,
@@ -1816,6 +1850,11 @@ def main() -> None:
         default=os.environ.get("FORKMIND_BACKEND_API_KEY", ""),
         help="Optional Bearer API key for the external backend",
     )
+    ap.add_argument(
+        "--ja-guard-model",
+        default=os.environ.get("FORKMIND_JA_GUARD_MODEL"),
+        help="Optional 0.8B MLX decision model path for Qwen4-only JA foreign-leak guard",
+    )
     args = ap.parse_args()
     mlx_cache_cap = apply_mlx_memory_limit(args.mlx_memory_limit_gb)
 
@@ -1865,6 +1904,7 @@ def main() -> None:
         peer_extra_body=args.peer_extra_body, council_judge_extra_body=args.council_judge_extra_body,
         swarm_extra_body=args.swarm_extra_body,
         backend_url=args.backend_url, backend_model=args.backend_model, backend_api_key=args.backend_api_key,
+        ja_guard_model=args.ja_guard_model,
     )
     if mlx_cache_cap is not None:  # the engine sets its own, larger cache limit while loading
         mx.set_cache_limit(mlx_cache_cap)

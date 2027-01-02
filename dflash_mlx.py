@@ -453,7 +453,7 @@ def load(model_id: str):
 
 
 def load_draft(draft_id: str) -> DFlashDraftModel:
-    path = Path(snapshot_download(draft_id, allow_patterns=["*.safetensors", "*.json"]))
+    path = Path(draft_id) if Path(draft_id).is_dir() else Path(snapshot_download(draft_id, allow_patterns=["*.safetensors", "*.json"]))
     cfg = json.loads((path / "config.json").read_text())
     dflash = cfg.get("dflash_config", {})
     rope = cfg.get("rope_parameters") or cfg.get("rope_scaling")

@@ -130,6 +130,7 @@ CHAT_HTML = r"""<!doctype html>
       <label class="chip" title="URL自動読込とWeb検索ツールを有効化"><input type="checkbox" id="webToggle" checked />Web検索</label>
       <label class="chip" title="ForkMind 記憶（Memory）を自動で参照"><input type="checkbox" id="memToggle" checked />Memory</label>
       <button class="chip" id="newBtn" type="button">新規チャット</button>
+      <a class="chip" href="/settings">Settings</a>
       <a class="chip" href="/dashboard">Dashboard</a>
     </div>
   </header>

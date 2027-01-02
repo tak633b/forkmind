@@ -36,6 +36,7 @@ from compat_api import (
 )
 from dashboard import DASHBOARD_HTML
 from chat_ui import CHAT_HTML
+from settings_ui import SETTINGS_HTML, load_app_config, save_app_config
 from easy_mem import EasyMemStore
 from harness_zero import HarnessZeroStore
 from ja_guard import Qwen4JapaneseGuard, is_qwen4_model
@@ -701,6 +702,12 @@ def make_handler(state: ForkMindState):
             if path in ("/", "/chat"):
                 self._send_html(CHAT_HTML)
                 return
+            if path == "/settings":
+                self._send_html(SETTINGS_HTML)
+                return
+            if path == "/v1/config":
+                self._send_json(200, load_app_config())
+                return
             if path.startswith("/v1/chat/jobs/"):
                 job_id = path[len("/v1/chat/jobs/"):].strip("/")
                 with chat_jobs_lock:
@@ -1151,6 +1158,30 @@ def make_handler(state: ForkMindState):
                 self._send_json(200, openai_to_responses_response(
                     model_id, text, parsed_tcs, prompt_tokens, comp_tokens, cached_toks, fm_meta
                 ))
+                return
+
+            if self.path == "/v1/config":
+                saved = save_app_config(body)
+                if state.backend is not None and saved.get("backend_model"):
+                    state.backend.default_model = str(saved["backend_model"])
+                if saved.get("ja_guard_model") is not None:
+                    state.ja_guard.decision_model_path = str(saved["ja_guard_model"]) or None
+                self._send_json(200, {"ok": True, "config": saved})
+                return
+
+            if self.path == "/v1/config/probe_models":
+                probe_url = str(body.get("backend_url") or (state.backend.base_url if state.backend else "")).strip()
+                probe_key = str(body.get("backend_api_key") or (state.backend.api_key if state.backend else ""))
+                if not probe_url:
+                    self._send_json(400, {"ok": False, "error": "backend_url is empty"})
+                    return
+                probe = ExternalBackendClient(probe_url, "default", api_key=probe_key, timeout=8.0)
+                self._send_json(200, probe.health())
+                return
+
+            if self.path == "/v1/admin/restart":
+                self._send_json(200, {"ok": True, "restarting": True})
+                threading.Timer(0.25, lambda: os._exit(42)).start()
                 return
 
             if self.path == "/v1/memory/easymem/add":
@@ -1855,7 +1886,27 @@ def main() -> None:
         default=os.environ.get("FORKMIND_JA_GUARD_MODEL"),
         help="Optional 0.8B MLX decision model path for Qwen4-only JA foreign-leak guard",
     )
+    ap.add_argument(
+        "--use-app-config",
+        action="store_true",
+        help="Load defaults from ~/.forkmind/config.json (used by ForkMind.app menubar app)",
+    )
     args = ap.parse_args()
+    if args.use_app_config:
+        cfg = load_app_config()
+        args.host = str(cfg.get("host") or args.host)
+        args.port = int(cfg.get("port") or args.port)
+        if cfg.get("backend_url"):
+            args.backend_url = str(cfg["backend_url"])
+        if cfg.get("backend_model"):
+            args.backend_model = str(cfg["backend_model"])
+            args.served_model_name = str(cfg.get("served_model_name") or cfg["backend_model"])
+        if cfg.get("backend_api_key"):
+            args.backend_api_key = str(cfg["backend_api_key"])
+        if cfg.get("memory_dir"):
+            args.memory_dir = str(cfg["memory_dir"])
+        if cfg.get("ja_guard_enabled", True) and cfg.get("ja_guard_model"):
+            args.ja_guard_model = str(cfg["ja_guard_model"])
     mlx_cache_cap = apply_mlx_memory_limit(args.mlx_memory_limit_gb)
 
     # Smart defaults when running the bundled Glimmer 1.5 path without overriding flags

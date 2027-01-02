@@ -20,3 +20,4 @@ logs/
 forkmind.toml
 forkmind.16gb.toml
 .forkmind_fleet.pids.json
+dist/

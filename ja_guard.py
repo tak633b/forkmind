@@ -247,12 +247,18 @@ class Qwen4JapaneseGuard:
         return {"verdict": verdict, "reason": "decision_08b", "scan": scan, "elapsed_ms": round((time.perf_counter() - t0) * 1000, 2)}
 
     def build_regeneration_instruction(self, scan: dict[str, Any]) -> str:
-        bad_items = list(scan.get("en_suspects") or []) + list(scan.get("zh_chars") or []) + list(scan.get("ko_chars") or [])
-        banned = "、".join(bad_items[:10])
+        parts: list[str] = []
+        if scan.get("en_suspects"):
+            parts.append("英単語・アルファベット")
+        if scan.get("zh_chars"):
+            parts.append("中国語の簡体字・非JIS漢字")
+        if scan.get("ko_chars"):
+            parts.append("韓国語")
+        kinds = "・".join(parts) or "外国語"
         return (
-            f"前回の回答に不自然な外国語・簡体字の混入（{banned}）が含まれていました。"
-            "これらの語句や文字は一切使わず、100%自然で正確な日本語（JIS漢字・ひらがな・カタカナ）だけで書き直してください。"
-            "前置きや謝罪は不要です。書き直した本文だけを出力してください。"
+            f"前回の回答に不自然な{kinds}が混入していました。"
+            "英単語・アルファベット・簡体字は1文字も使わず、100%自然で美しい日本語（ひらがな・カタカナ・日本の常用漢字）だけで書き直してください。"
+            "前置き・謝罪・英語での説明は一切書かず、日本語の本文だけを出力してください。"
         )
 
     def guard_and_regenerate(

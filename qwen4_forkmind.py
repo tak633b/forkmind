@@ -108,6 +108,11 @@ def load_qwen4_target(
         _apply_omlx_verify_qmm_patch()
     if _apply_omlx_sdpa_split_patch is not None:
         _apply_omlx_sdpa_split_patch()
+    try:
+        from omlx.oqh.loading import install_load_hook as _install_oqh_load_hook
+        _install_oqh_load_hook()
+    except Exception:
+        pass
     import mlx_vlm
 
     apply_mlx_vlm_qwen4_exp_compat_patch()
